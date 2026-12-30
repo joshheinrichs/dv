@@ -2,7 +2,7 @@
 //! and `derivation()` finds the ones its attributes mention (docs/design.md).
 
 use dv_store::path::{HASH_LEN, STORE_DIR};
-use dv_store::{Derivation, InputNode, StorePath};
+use dv_store::{Derivation, HashModulo, InputNode, StorePath};
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -69,6 +69,16 @@ fn is_nix32(c: u8) -> bool {
     matches!(c, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
 }
 
+/// What other derivations can need of one this run made. Not its text: that is most of the memory
+/// a run would hold, and goes to the cache or `--dump` as soon as it is written.
+#[derive(Debug)]
+pub struct Made {
+    pub srcs: Box<[StorePath]>,
+    pub drvs: Box<[StorePath]>,
+    pub outputs: Box<[String]>,
+    pub modulo: HashModulo,
+}
+
 /// Where derivations not made in this run come from (the cache).
 pub type DrvLoader = Box<dyn Fn(&StorePath) -> Option<Derivation> + Send + Sync>;
 
@@ -76,11 +86,9 @@ pub type DrvLoader = Box<dyn Fn(&StorePath) -> Option<Derivation> + Send + Sync>
 pub struct Registry {
     /// store path hash part, or placeholder digest, -> context
     by_key: RwLock<HashMap<Key, Ctx>>,
-    /// every derivation dv made, by `.drv` path, as its ATerm: a third of the memory of a
-    /// [`Derivation`], and parsed again only for what needs more than its path (`Deep`
-    /// closures, `hashDerivationModulo` of input-addressed dependents, the store writer)
-    made: RwLock<HashMap<StorePath, Arc<str>>>,
-    /// derivations parsed back, or loaded from the cache
+    /// every derivation dv made, by `.drv` path
+    made: RwLock<HashMap<StorePath, Arc<Made>>>,
+    /// derivations loaded from the cache
     drvs: RwLock<HashMap<StorePath, Arc<Derivation>>>,
     pub loader: OnceLock<DrvLoader>,
     /// derivations of this run that came from the cache, not loaded until something needs them
@@ -104,17 +112,16 @@ impl Registry {
         Ok(())
     }
 
-    /// A derivation this run made: `aterm` is its `.drv`.
-    pub fn register_drv(&self, path: &StorePath, aterm: Arc<str>) {
-        self.made.write().unwrap().insert(path.clone(), aterm);
+    /// A derivation this run made.
+    pub fn register_drv(&self, path: &StorePath, made: Made) {
+        self.made.write().unwrap().insert(path.clone(), Arc::new(made));
     }
 
     pub fn has_drv(&self, path: &StorePath) -> bool {
         self.made.read().unwrap().contains_key(path) || self.drvs.read().unwrap().contains_key(path)
     }
 
-    /// The `.drv` of a derivation this run made.
-    pub fn aterm(&self, path: &StorePath) -> Option<Arc<str>> {
+    pub fn made(&self, path: &StorePath) -> Option<Arc<Made>> {
         self.made.read().unwrap().get(path).cloned()
     }
 
@@ -123,16 +130,12 @@ impl Registry {
         self.cached.lock().unwrap().insert(path.clone());
     }
 
-    /// A derivation of this run, or one the loader still has.
+    /// A derivation the loader has.
     pub fn drv(&self, path: &StorePath) -> Option<Arc<Derivation>> {
         if let Some(d) = self.drvs.read().unwrap().get(path) {
             return Some(d.clone());
         }
-        let d = match self.aterm(path) {
-            Some(text) => dv_store::aterm::parse(path.name().strip_suffix(".drv")?, &text).expect("an ATerm dv wrote"),
-            None => self.loader.get()?(path)?,
-        };
-        let d = Arc::new(d);
+        let d = Arc::new(self.loader.get()?(path)?);
         self.drvs.write().unwrap().insert(path.clone(), d.clone());
         Some(d)
     }
@@ -185,15 +188,9 @@ impl Registry {
         made.len() + self.cached.lock().unwrap().iter().filter(|p| !made.contains_key(*p)).count()
     }
 
-    /// Every derivation of this run, instantiated or from the cache, as its `.drv`.
-    pub fn aterms(&self) -> Vec<(StorePath, Arc<str>)> {
-        let mut out: Vec<(StorePath, Arc<str>)> = self.made.read().unwrap().iter().map(|(p, a)| (p.clone(), a.clone())).collect();
-        let cached: Vec<StorePath> = self.cached.lock().unwrap().iter().filter(|p| self.aterm(p).is_none()).cloned().collect();
-        for p in cached {
-            if let Some(d) = self.drv(&p) {
-                out.push((p, Arc::from(d.unparse(false, None).expect("a parsed derivation unparses"))));
-            }
-        }
-        out
+    /// The derivations of this run that came from the cache.
+    pub fn from_cache(&self) -> Vec<(StorePath, Arc<Derivation>)> {
+        let paths: Vec<StorePath> = self.cached.lock().unwrap().iter().filter(|p| self.made(p).is_none()).cloned().collect();
+        paths.into_iter().filter_map(|p| self.drv(&p).map(|d| (p, d))).collect()
     }
 }

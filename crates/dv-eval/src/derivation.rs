@@ -2,14 +2,14 @@
 //! Derivations in the attributes have become their `out` path, as `printValueAsJSON` and
 //! `coerceToString` do in Nix.
 
-use crate::context::{Collected, Ctx, Registry};
+use crate::context::{Collected, Ctx, Made, Registry};
 use anyhow::{Context, bail};
 use dv_store::path::{check_name, hash_placeholder, render_placeholder, unknown_ca_output};
 use dv_store::{Algo, Derivation, Escaped, Hash, HashModulo, Method, Output, StorePath};
 use serde_json::Value as J;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 pub struct Instantiated {
     pub drv_path: StorePath,
@@ -18,9 +18,10 @@ pub struct Instantiated {
     pub outputs: BTreeMap<String, String>,
     /// as the `outputs` attribute ordered them
     pub output_order: Vec<String>,
-    /// the `.drv` as written
-    pub aterm: Arc<str>,
 }
+
+/// Takes each `.drv` as it is written: nothing holds its text afterwards.
+pub type Sink<'a> = &'a dyn Fn(&StorePath, &str) -> anyhow::Result<()>;
 
 /// `coerceToString` with `coerceMore`, as Nix does for non-structured attributes.
 pub fn coerce(v: &J) -> anyhow::Result<String> {
@@ -52,12 +53,16 @@ fn boolean(v: &J, what: &str) -> anyhow::Result<bool> {
     v.as_bool().with_context(|| format!("'{what}' must be a bool"))
 }
 
-/// Memoised `hashDerivationModulo` over the derivations in `registry`.
+/// `hashDerivationModulo` of the derivations in the registry: known for those this run made,
+/// computed once for those from the cache.
 #[derive(Default)]
 pub struct ModuloCache(Mutex<HashMap<StorePath, HashModulo>>);
 
 impl ModuloCache {
     pub fn get(&self, reg: &Registry, p: &StorePath) -> HashModulo {
+        if let Some(m) = reg.made(p) {
+            return m.modulo.clone();
+        }
         if let Some(h) = self.0.lock().unwrap().get(p) {
             return h.clone();
         }
@@ -71,10 +76,10 @@ impl ModuloCache {
 /// `json`: the structured attrs already written (keys sorted, `__structuredAttrs`,
 /// `__contentAddressed`, `__impure`, `args` and `__ignoreNulls` left out), when `attrs` holds
 /// only what the derivation itself reads.
-pub fn instantiate(attrs: &BTreeMap<String, J>, json: Option<Escaped>, reg: &Registry, modulo: &ModuloCache) -> anyhow::Result<Instantiated> {
+pub fn instantiate(attrs: &BTreeMap<String, J>, json: Option<Escaped>, reg: &Registry, modulo: &ModuloCache, sink: Sink) -> anyhow::Result<Instantiated> {
     let name = string(attrs.get("name").context("required attribute 'name' missing")?, "name")?;
     check_name(name).map_err(|e| anyhow::anyhow!("invalid derivation name: {e}"))?;
-    let r = instantiate_inner(name, attrs, json, reg, modulo);
+    let r = instantiate_inner(name, attrs, json, reg, modulo, sink);
     r.with_context(|| format!("while evaluating derivation '{name}'"))
 }
 
@@ -84,6 +89,7 @@ fn instantiate_inner(
     json_text: Option<Escaped>,
     reg: &Registry,
     modulo: &ModuloCache,
+    sink: Sink,
 ) -> anyhow::Result<Instantiated> {
     let t = crate::prof::now();
     let structured = attrs.get("__structuredAttrs").map(|v| boolean(v, "__structuredAttrs")).transpose()?.unwrap_or(false);
@@ -242,18 +248,24 @@ fn instantiate_inner(
 
     crate::prof::detail("inst: outputs", t);
     let t = crate::prof::now();
-    let (drv_path, aterm) = drv.drv_path()?;
+    let drv_path = drv.with_drv(|p, aterm| sink(&p, aterm).map(|()| p))??;
     crate::prof::detail("inst: aterm+hash", t);
     let t = crate::prof::now();
-    let paths = register(reg, &drv_path, &drv, aterm.clone())?;
+    let made = Made {
+        srcs: drv.input_srcs.iter().cloned().collect(),
+        drvs: drv.input_drvs.keys().cloned().collect(),
+        outputs: drv.outputs.keys().cloned().collect(),
+        modulo: drv.hash_modulo(false, &mut |p| modulo.get(reg, p))?,
+    };
+    let paths = register(reg, &drv_path, &drv, made)?;
     crate::prof::detail("inst: register", t);
-    Ok(Instantiated { drv_path, name: std::mem::take(&mut drv.name), outputs: paths, output_order: outputs, aterm })
+    Ok(Instantiated { drv_path, name: std::mem::take(&mut drv.name), outputs: paths, output_order: outputs })
 }
 
 /// Make `drv` known: as a derivation, and its path and outputs for string context. Returns the
 /// path (or placeholder) of each output.
-pub fn register(reg: &Registry, drv_path: &StorePath, drv: &Derivation, aterm: Arc<str>) -> anyhow::Result<BTreeMap<String, String>> {
-    reg.register_drv(drv_path, aterm);
+pub fn register(reg: &Registry, drv_path: &StorePath, drv: &Derivation, made: Made) -> anyhow::Result<BTreeMap<String, String>> {
+    reg.register_drv(drv_path, made);
     reg.register_path(drv_path, Ctx::Deep(drv_path.clone()));
     let mut paths = BTreeMap::new();
     for (o, out) in &drv.outputs {
@@ -288,9 +300,14 @@ fn deep_closure(reg: &Registry, root: &StorePath, ctx: &mut Collected) {
             continue;
         }
         ctx.srcs.insert(p.clone());
-        let Some(d) = reg.drv(&p) else { continue };
-        ctx.drvs.entry(p.clone()).or_default().outputs.extend(d.outputs.keys().cloned());
-        ctx.srcs.extend(d.input_srcs.iter().cloned());
-        todo.extend(d.input_drvs.keys().cloned());
+        if let Some(m) = reg.made(&p) {
+            ctx.drvs.entry(p.clone()).or_default().outputs.extend(m.outputs.iter().cloned());
+            ctx.srcs.extend(m.srcs.iter().cloned());
+            todo.extend(m.drvs.iter().cloned());
+        } else if let Some(d) = reg.drv(&p) {
+            ctx.drvs.entry(p.clone()).or_default().outputs.extend(d.outputs.keys().cloned());
+            ctx.srcs.extend(d.input_srcs.iter().cloned());
+            todo.extend(d.input_drvs.keys().cloned());
+        }
     }
 }

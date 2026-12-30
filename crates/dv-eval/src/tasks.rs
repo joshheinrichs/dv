@@ -16,13 +16,13 @@ use crate::engine::{Engine, Loader};
 use crate::globals::{list_dir, list_dir_having};
 use crate::trace::{Input, Trace, dir_hash, file_hash, tree_hash};
 use dv_store::StorePath;
-use starlark::environment::Module;
+use starlark::environment::{FrozenModule, Module};
 use starlark::eval::Evaluator;
 use starlark::values::OwnedFrozenValue;
 use std::cell::RefCell;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, ThreadId};
@@ -192,36 +192,36 @@ impl Task {
             let kept = kept.as_ref().map(|k| k.iter().cloned().collect());
             engine.register_source(StorePath::parse(sp)?, crate::engine::Source { path: path.clone(), kept });
         }
-        let frozen = Module::with_temp_heap(|module| -> anyhow::Result<_> {
-            module.set_extra_value(entry.result.to_value(module.heap(), Some(engine))?);
-            module.freeze().map_err(|e| anyhow::anyhow!("{e:?}"))
-        })?;
-        Ok(Done { value: frozen.owned_extra_value().expect("result"), fingerprint: entry.fingerprint.as_str().into() })
+        Ok(Done { value: entry.result.freeze(engine)?, fingerprint: entry.fingerprint.as_str().into() })
     }
 
     fn run(self: &Arc<Self>, engine: &Arc<Engine>) -> Result<Done, Arc<str>> {
-        STACK.with(|s| s.borrow_mut().push(Frame { task: Some(self.clone()), pending: None, trace: Some(Trace::default()) }));
+        STACK.with(|s| s.borrow_mut().push(Frame { task: Some(self.clone()), pending: None, trace: Some(Trace::default()), held: vec![] }));
         let p = crate::prof::span(crate::prof::Phase::Task);
         let r = self.call(engine);
         drop(p);
         let _p = crate::prof::span(crate::prof::Phase::Result);
         let frame = STACK.with(|s| s.borrow_mut().pop()).expect("frame");
-        let value = match (r, frame.pending) {
-            (_, Some(e)) | (Err(e), None) => return Err(Arc::from(format!("while evaluating {}:\n{e:#}", self.display()))),
+        let failed = |e: anyhow::Error| Arc::from(format!("while evaluating {}:\n{e:#}", self.display()));
+        let returned = match (r, frame.pending) {
+            (_, Some(e)) | (Err(e), None) => return Err(failed(e)),
             (Ok(v), None) => v,
         };
         let trace = frame.trace.unwrap_or_default();
-        // as data, the result can be stored and fingerprinted; otherwise (lambdas) its
-        // dependents can never be validated, so it gets a fingerprint nothing will match
-        let data = Data::from_value(value.value(), &|v| engine.func(v, None));
-        let fingerprint = match &data {
-            Ok(d) => d.fingerprint(Mode::Content(engine)),
-            Err(e) => {
+        let data = match returned {
+            Returned::Data(d) => d,
+            // its dependents can never be validated: a fingerprint nothing will match. It may
+            // point into the modules the task held, which stay loaded
+            Returned::Other(value, e) => {
                 log::debug!("{}: result not cacheable: {e:#}", self.display());
-                format!("uncacheable:{:?}:{}", std::time::SystemTime::now(), self.id())
+                return Ok(Done { value, fingerprint: format!("uncacheable:{:?}:{}", std::time::SystemTime::now(), self.id()).into() });
             }
         };
-        if let (Some(cache), Ok(data)) = (&engine.cache, data) {
+        let value = data.freeze(engine).map_err(failed)?;
+        let fingerprint = data.fingerprint(Mode::Content(engine));
+        // `data` still holds the functions `value` points to
+        engine.release(frame.held);
+        if let Some(cache) = &engine.cache {
             engine.persist_sets(&data);
             let entry = Entry { display: self.display(), fingerprint: fingerprint.clone(), ctx: engine.contexts_of(&data), result: data, trace };
             cache.put_entry(&self.set.id, &self.name, &entry);
@@ -229,7 +229,7 @@ impl Task {
         Ok(Done { value, fingerprint: fingerprint.into() })
     }
 
-    fn call(&self, engine: &Arc<Engine>) -> anyhow::Result<OwnedFrozenValue> {
+    fn call(&self, engine: &Arc<Engine>) -> anyhow::Result<Returned> {
         let set = &self.set;
         let f = set.func.value(engine)?;
         // the code that runs: the function's module, and any function among the arguments
@@ -241,8 +241,8 @@ impl Task {
         }
         let loader = Loader { engine: engine.clone(), dir: set.func.module.parent().unwrap().to_path_buf() };
         let ctx = engine.ctx();
-        let frozen = Module::with_temp_heap(|module| -> anyhow::Result<_> {
-            {
+        Module::with_temp_heap(|module| {
+            let not_data = {
                 let mut eval = Evaluator::new(&module);
                 eval.set_loader(&loader);
                 eval.extra = Some(&ctx);
@@ -260,12 +260,24 @@ impl Task {
                 if crate::prof::STARLARK.is_some() {
                     crate::prof::add_starlark(eval.gen_profile().map_err(|e| e.into_anyhow())?);
                 }
-                module.set_extra_value(v);
-            }
-            module.freeze().map_err(|e| anyhow::anyhow!("{e:?}"))
-        })?;
-        Ok(frozen.owned_extra_value().expect("result"))
+                match Data::from_value(v, &|f| engine.func(f, None)) {
+                    Ok(d) => return Ok(Returned::Data(d)),
+                    Err(e) => {
+                        module.set_extra_value(v);
+                        e
+                    }
+                }
+            };
+            let frozen = module.freeze().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            Ok(Returned::Other(frozen.owned_extra_value().expect("just set"), not_data))
+        })
     }
+}
+
+/// What a task's function returned: data, or a value that is not (a lambda, say) and why.
+enum Returned {
+    Data(Data),
+    Other(OwnedFrozenValue, anyhow::Error),
 }
 
 /// What a thread is evaluating: a task, a module (`task: None`), or a cache check
@@ -275,6 +287,8 @@ struct Frame {
     task: Option<Arc<Task>>,
     pending: Option<anyhow::Error>,
     trace: Option<Trace>,
+    /// the modules a task loaded for itself
+    held: Vec<(PathBuf, FrozenModule)>,
 }
 
 thread_local! {
@@ -283,12 +297,28 @@ thread_local! {
 
 /// Run `f` as a module frame: collects pending errors, and returns what the module read.
 pub fn with_frame<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<(T, Trace)> {
-    STACK.with(|s| s.borrow_mut().push(Frame { task: None, pending: None, trace: Some(Trace::default()) }));
+    STACK.with(|s| s.borrow_mut().push(Frame { task: None, pending: None, trace: Some(Trace::default()), held: vec![] }));
     let r = f();
     let frame = STACK.with(|s| s.borrow_mut().pop()).expect("frame");
     match frame.pending {
         Some(e) => Err(e),
         None => r.map(|v| (v, frame.trace.unwrap_or_default())),
+    }
+}
+
+/// Whether a task's own code is running, not a module's top level.
+pub(crate) fn in_task() -> bool {
+    STACK.with(|s| s.borrow().last().is_some_and(|f| f.task.is_some()))
+}
+
+/// The module at `path`, if the running task holds it.
+pub(crate) fn held(path: &Path) -> Option<FrozenModule> {
+    STACK.with(|s| s.borrow().last()?.held.iter().find(|(p, _)| p == path).map(|(_, m)| m.clone()))
+}
+
+pub(crate) fn hold(path: &Path, m: &FrozenModule) {
+    if in_task() {
+        STACK.with(|s| s.borrow_mut().last_mut().expect("a task").held.push((path.to_path_buf(), m.clone())));
     }
 }
 
@@ -506,7 +536,7 @@ impl Engine {
 /// Whether what an evaluation read is still so. Tasks it names are forced (from the cache, if
 /// they hold), without becoming inputs of whoever is running here.
 pub(crate) fn input_holds(engine: &Arc<Engine>, i: &Input) -> bool {
-    STACK.with(|s| s.borrow_mut().push(Frame { task: None, pending: None, trace: None }));
+    STACK.with(|s| s.borrow_mut().push(Frame { task: None, pending: None, trace: None, held: vec![] }));
     let ok = match i {
         Input::Module { path, closure } => engine.module_closure(path).as_ref() == Some(closure),
         Input::File { path, hash } => file_hash(path) == *hash,
@@ -532,13 +562,7 @@ impl LazySet {
     /// again finds this set by identity.
     fn args_value(self: &Arc<Self>, engine: &Arc<Engine>) -> anyhow::Result<&OwnedFrozenValue> {
         let r = self.frozen_args.get_or_init(|| {
-            let v = Module::with_temp_heap(|module| -> anyhow::Result<_> {
-                module.set_extra_value(self.args.to_value(module.heap(), Some(engine))?);
-                module.freeze().map_err(|e| anyhow::anyhow!("{e:?}"))
-            })
-            .map_err(|e| format!("{e:#}"))?
-            .owned_extra_value()
-            .expect("args");
+            let v = self.args.freeze(engine).map_err(|e| format!("{e:#}"))?;
             if let Ok(f) = self.func.value(engine) {
                 // SAFETY: the set holds the args' heap, and sets live as long as the engine
                 let a = unsafe { v.unchecked_frozen_value() };

@@ -10,7 +10,8 @@ use starlark::values::dict::{AllocDict, DictRef};
 use starlark::values::list::ListRef;
 use starlark::values::structs::{AllocStruct, StructRef};
 use starlark::values::tuple::{AllocTuple, TupleRef};
-use starlark::values::{FrozenValue, Heap, Value, ValueLike};
+use starlark::environment::Module;
+use starlark::values::{FrozenValue, Heap, OwnedFrozenValue, Value, ValueLike};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -35,7 +36,7 @@ impl Func {
         }
         let m = engine.load(&self.module)?;
         let (v, _) = m.get_any_visibility(&self.name).with_context(|| format!("{} has no global '{}'", self.module.display(), self.name))?;
-        // SAFETY: loaded modules live as long as the engine
+        // SAFETY: a module `load` was asked for stays loaded
         let v = unsafe { v.unchecked_frozen_value() };
         Ok(*self.value.get_or_init(|| v))
     }
@@ -197,6 +198,15 @@ impl Data {
             }),
             Data::Poison(m, a) => heap.alloc(Poison { msg: m.clone(), attrs: a.clone() }),
         })
+    }
+
+    /// As a frozen value in a heap of its own, sharing nothing with where the data came from.
+    pub fn freeze(&self, engine: &Arc<Engine>) -> anyhow::Result<OwnedFrozenValue> {
+        let m = Module::with_temp_heap(|module| -> anyhow::Result<_> {
+            module.set_extra_value(self.to_value(module.heap(), Some(engine))?);
+            module.freeze().map_err(|e| anyhow::anyhow!("{e:?}"))
+        })?;
+        Ok(m.owned_extra_value().expect("just set"))
     }
 
     /// A canonical spelling: equal for equal data, stable across runs.

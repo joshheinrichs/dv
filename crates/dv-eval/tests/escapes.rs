@@ -16,7 +16,7 @@ fn escapes_match_nix() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("escapes.star");
     std::fs::write(&file, FILE).unwrap();
-    let engine = Engine::new(tmp.path().to_path_buf(), 0, None).unwrap();
+    let engine = Engine::new(tmp.path().to_path_buf(), 0, None, Some(tmp.path().to_path_buf())).unwrap();
     let m = engine.load(&file).unwrap();
     for (name, path) in [
         ("structured", "/nix/store/qg01p2kmr7rzgswz9qsd5drwvzqn5443-escapes.drv"),
@@ -26,7 +26,7 @@ fn escapes_match_nix() {
         let d = v.value().downcast_ref::<Drv>().unwrap();
         assert_eq!(d.drv_path.to_string(), path, "{name}");
         // and read back as it was written
-        let text = engine.registry.aterm(&d.drv_path).unwrap();
-        assert_eq!(*engine.registry.drv(&d.drv_path).unwrap().unparse(false, None).unwrap(), *text, "{name}");
+        let text = std::fs::read_to_string(tmp.path().join(d.drv_path.base_name())).unwrap();
+        assert_eq!(dv_store::aterm::parse("escapes", &text).unwrap().unparse(false, None).unwrap(), text, "{name}");
     }
 }

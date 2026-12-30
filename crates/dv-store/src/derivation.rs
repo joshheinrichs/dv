@@ -4,7 +4,6 @@ use crate::hash::{Algo, Hash};
 use crate::path::{Method, PathError, StorePath, make_fixed_output_path, make_store_path, make_text_path, output_path_name};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
@@ -282,8 +281,12 @@ impl Derivation {
         Ok(())
     }
 
-    /// The store path of the `.drv` file, and its contents.
-    pub fn drv_path(&self) -> Result<(StorePath, Arc<str>), PathError> {
+    pub fn drv_path(&self) -> Result<StorePath, PathError> {
+        self.with_drv(|p, _| p)
+    }
+
+    /// `f` with the store path of the `.drv` file and its contents.
+    pub fn with_drv<T>(&self, f: impl FnOnce(StorePath, &str) -> T) -> Result<T, PathError> {
         // both sorted already: merged, not collected
         let (mut a, mut b) = (self.input_srcs.iter().peekable(), self.input_drvs.keys().peekable());
         let refs = std::iter::from_fn(|| match (a.peek(), b.peek()) {
@@ -296,7 +299,7 @@ impl Derivation {
             (Some(_), None) => a.next(),
             (None, _) => b.next(),
         });
-        self.with_aterm(false, None, |aterm| Ok((make_text_path(&format!("{}.drv", self.name), aterm.as_bytes(), refs)?, Arc::from(aterm))))
+        self.with_aterm(false, None, |aterm| Ok(f(make_text_path(&format!("{}.drv", self.name), aterm.as_bytes(), refs)?, aterm)))
     }
 
     /// `hashDerivationModulo(drv, mask)`. `lookup` gives the (memoised) result for an input.

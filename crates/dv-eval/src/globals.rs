@@ -362,12 +362,9 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
         crate::prof::detail("drv: json", t);
         let t = crate::prof::now();
         let e = &ctx(eval).engine;
-        let i = instantiate(&attrs, json.map(Escaped), &e.registry, &e.modulo)?;
+        let i = instantiate(&attrs, json.map(Escaped), &e.registry, &e.modulo, &|p, aterm| e.write_drv(p, aterm))?;
         crate::prof::detail("drv: instantiate", t);
         record_drv(&i.drv_path);
-        if let Some(c) = &e.cache {
-            c.put_drv(&i.drv_path, &i.aterm);
-        }
         Ok(Drv {
             name: i.name,
             drv_path: i.drv_path,
@@ -487,7 +484,7 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
     fn load_module<'v>(#[starlark(require = pos)] p: &str, eval: &mut Evaluator<'v, '_, '_>) -> anyhow::Result<Value<'v>> {
         let abs = resolve(eval, p);
         let engine = ctx(eval).engine.clone();
-        let m = engine.load(&abs)?;
+        let m = engine.load_module(&abs)?;
         record(Input::Module { path: abs.clone(), closure: engine.closure(&abs).unwrap_or_default() });
         let mut fields = vec![];
         for name in m.names() {
@@ -495,7 +492,7 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
                 continue;
             }
             let v = m.get(&name)?;
-            // SAFETY: loaded modules live as long as the engine
+            // SAFETY: the module lives as long as the task that loaded it, which this heap is of
             fields.push((name.as_str().to_string(), unsafe { v.unchecked_frozen_value() }.to_value()));
         }
         Ok(eval.heap().alloc(AllocStruct(fields)))

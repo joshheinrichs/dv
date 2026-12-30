@@ -76,6 +76,19 @@ found by following "waits for" edges between threads and is reported as an error
 
 Results are frozen starlark heaps. They're `Send + Sync`, and they live as long as the engine.
 
+## What a run keeps
+
+A run holds what later packages can ask for, not what it took to make each one:
+
+- **Results** are rebuilt from data, as they are when they come from the cache, so a result
+  shares no memory with the heap or the files of the task that made it. One that isn't data
+  (it holds a lambda, say) is frozen where it is, and the files its task loaded stay loaded.
+- **Package files** loaded with `load_module` are dropped when the task that loaded them is
+  done, unless another task asked for the same file or a lazy set or result holds one of its
+  functions. A file asked for again after that is evaluated once more, and then stays.
+- **`.drv` texts** go to the cache and to `--dump` as they are written. In memory a derivation
+  is its inputs, its output names and its `hashDerivationModulo`.
+
 ## Incremental evaluation
 
 While a task runs, everything it reads goes into its *trace*, in the order it was read:

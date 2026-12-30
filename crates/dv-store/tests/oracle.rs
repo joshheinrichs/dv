@@ -45,7 +45,7 @@ fn drvs_roundtrip() {
     let (mut ia, mut fixed) = (0, 0);
     for (sp, (drv, text)) in &drvs {
         assert_eq!(&drv.unparse(false, None).unwrap(), text, "{sp}: unparse");
-        assert_eq!(&drv.drv_path().unwrap().0, sp, "{sp}: drv path");
+        assert_eq!(&drv.drv_path().unwrap(), sp, "{sp}: drv path");
         // blank the paths nix computed and compute them again
         let mut blank = drv.clone();
         for (name, out) in blank.outputs.iter_mut() {

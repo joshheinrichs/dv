@@ -5,7 +5,7 @@ use crate::cache::{Cache, CtxJ, ModuleRecord};
 use crate::context::{Ctx, Registry};
 use crate::data::{Data, Func};
 use crate::derivation::ModuloCache;
-use crate::tasks::{LazySet, Pool, Waits, record_source, with_frame};
+use crate::tasks::{self, LazySet, Pool, Waits, record_source, with_frame};
 use anyhow::{Context, bail};
 use dv_store::{Hash, StorePath};
 use starlark::any::ProvidesStaticType;
@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// A source `path()` added: where it is on disk, and which entries the filter kept (`None`: all).
@@ -49,6 +49,8 @@ pub struct Engine {
     /// Nix hashes each source path once (`srcToStore`)
     pub(crate) nar_hashes: Mutex<HashMap<PathBuf, Hash>>,
     pub cache: Option<Arc<Cache>>,
+    /// where every `.drv` is written, as well
+    dump: Option<PathBuf>,
     pub stats: Stats,
     modules: Mutex<HashMap<PathBuf, Arc<ModuleSlot>>>,
     /// per loaded module: hash of its source, its loads' closures, and what its top level read
@@ -89,7 +91,18 @@ impl Root {
 }
 
 /// A module loaded once, or the error it failed with.
-type ModuleSlot = OnceLock<Result<FrozenModule, String>>;
+#[derive(Default)]
+struct ModuleSlot {
+    loaded: OnceLock<Result<Loaded, String>>,
+    /// something other than the task that loaded it uses it: it stays
+    shared: AtomicBool,
+}
+
+struct Loaded {
+    module: FrozenModule,
+    /// its own functions, as [`Engine::funcs`] knows them
+    funcs: Vec<ValueIdentity<'static>>,
+}
 
 /// Handed to builtins through `Evaluator::extra`.
 #[derive(ProvidesStaticType)]
@@ -106,8 +119,8 @@ thread_local! {
 
 impl Engine {
     /// `jobs` worker threads (0: evaluate on the calling thread only); results cached in
-    /// `cache` if given.
-    pub fn new(root: PathBuf, jobs: usize, cache: Option<PathBuf>) -> anyhow::Result<Arc<Engine>> {
+    /// `cache`, and every `.drv` written to the directory `dump`, if given.
+    pub fn new(root: PathBuf, jobs: usize, cache: Option<PathBuf>, dump: Option<PathBuf>) -> anyhow::Result<Arc<Engine>> {
         let cache = cache.map(Cache::open).transpose().context("opening the cache")?.map(Arc::new);
         let e = Arc::new(Engine {
             root,
@@ -119,6 +132,7 @@ impl Engine {
             sources: Mutex::default(),
             nar_hashes: Mutex::default(),
             cache: cache.clone(),
+            dump,
             stats: Stats::default(),
             modules: Mutex::default(),
             closures: RwLock::default(),
@@ -202,29 +216,95 @@ impl Engine {
         (c == r.closure).then_some(c)
     }
 
-    /// Load (once) and freeze a module.
+    /// Load and freeze a module, once: it stays loaded.
     pub fn load(self: &Arc<Self>, path: &Path) -> anyhow::Result<FrozenModule> {
-        let path = normalize(path);
-        // loaded already, the common case: nothing to allocate
-        let slot = self.modules.lock().unwrap().get(&*path).cloned();
-        if let Some(r) = slot.as_ref().and_then(|s| s.get()) {
-            return r.clone().map_err(anyhow::Error::msg);
-        }
-        let path = path.into_owned();
-        if LOADING.with(|l| l.borrow().contains(&path)) {
-            bail!("load cycle through {}", path.display());
-        }
-        let slot = self.modules.lock().unwrap().entry(path.clone()).or_default().clone();
-        let r = slot.get_or_init(|| {
-            LOADING.with(|l| l.borrow_mut().push(path.clone()));
-            let r = self.eval_module(&path).map_err(|e| format!("{e:#}"));
-            LOADING.with(|l| l.borrow_mut().pop());
-            r
-        });
-        r.clone().map_err(anyhow::Error::msg)
+        self.load_slot(&normalize(path), true)
     }
 
-    fn eval_module(self: &Arc<Self>, path: &Path) -> anyhow::Result<FrozenModule> {
+    /// Load a module for the running task, which holds it until it is done: a package's file is
+    /// mostly of use to that package only ([`Engine::release`]).
+    pub fn load_module(self: &Arc<Self>, path: &Path) -> anyhow::Result<FrozenModule> {
+        let path = normalize(path);
+        if let Some(m) = tasks::held(&path) {
+            return Ok(m);
+        }
+        let m = self.load_slot(&path, !tasks::in_task())?;
+        tasks::hold(&path, &m);
+        Ok(m)
+    }
+
+    fn load_slot(self: &Arc<Self>, path: &Path, share: bool) -> anyhow::Result<FrozenModule> {
+        let slot = {
+            let mut modules = self.modules.lock().unwrap();
+            match modules.get(path) {
+                Some(s) => {
+                    s.shared.store(true, Ordering::Relaxed);
+                    s.clone()
+                }
+                None => {
+                    let s = Arc::new(ModuleSlot { shared: share.into(), ..Default::default() });
+                    modules.insert(path.to_path_buf(), s.clone());
+                    s
+                }
+            }
+        };
+        let module = |r: &Result<Loaded, String>| r.as_ref().map(|l| l.module.clone()).map_err(|e| anyhow::Error::msg(e.clone()));
+        if let Some(r) = slot.loaded.get() {
+            return module(r);
+        }
+        if LOADING.with(|l| l.borrow().iter().any(|p| p == path)) {
+            bail!("load cycle through {}", path.display());
+        }
+        module(slot.loaded.get_or_init(|| {
+            LOADING.with(|l| l.borrow_mut().push(path.to_path_buf()));
+            let r = self.eval_module(path).map_err(|e| format!("{e:#}"));
+            LOADING.with(|l| l.borrow_mut().pop());
+            r
+        }))
+    }
+
+    /// A task is done with the modules it held. One that nothing else has asked for, and none of
+    /// whose functions is left in a lazy set or a result, is dropped. If it is asked for after
+    /// all it is loaded again, to stay: a file many packages use is evaluated twice, not each time.
+    pub(crate) fn release(&self, held: Vec<(PathBuf, FrozenModule)>) {
+        if held.is_empty() {
+            return;
+        }
+        let mut modules = self.modules.lock().unwrap();
+        let mut funcs = self.funcs.write().unwrap();
+        for (path, _) in &held {
+            let slot = &modules[path];
+            let Some(Ok(l)) = slot.loaded.get() else { continue };
+            if slot.shared.load(Ordering::Relaxed) || l.funcs.iter().any(|f| Arc::strong_count(&funcs[f]) > 1) {
+                continue;
+            }
+            l.funcs.iter().for_each(|f| drop(funcs.remove(f)));
+            modules.insert(path.clone(), Arc::new(ModuleSlot { shared: true.into(), ..Default::default() }));
+        }
+    }
+
+    /// The `.drv` of a derivation just made: to the cache, and where `dump` says.
+    pub fn write_drv(&self, path: &StorePath, aterm: &str) -> anyhow::Result<()> {
+        if let Some(c) = &self.cache {
+            c.put_drv(path, aterm);
+        }
+        if let Some(dir) = &self.dump {
+            let f = dir.join(path.base_name());
+            std::fs::write(&f, aterm).with_context(|| format!("writing {}", f.display()))?;
+        }
+        Ok(())
+    }
+
+    /// The `.drv`s of what came from the cache, where `dump` says.
+    pub fn dump_cached(&self) -> anyhow::Result<()> {
+        let Some(dir) = &self.dump else { return Ok(()) };
+        for (p, d) in self.registry.from_cache() {
+            std::fs::write(dir.join(p.base_name()), d.unparse(false, None)?)?;
+        }
+        Ok(())
+    }
+
+    fn eval_module(self: &Arc<Self>, path: &Path) -> anyhow::Result<Loaded> {
         let p = crate::prof::span(crate::prof::Phase::ModuleRead);
         let src = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let src_hash = Hash::sha256(&src).to_nix32();
@@ -263,15 +343,18 @@ impl Engine {
         let closure = closure_hash(&program, &load_closures, &trace.inputs);
         self.closures.write().unwrap().insert(path.to_path_buf(), closure.clone());
         let mut funcs = self.funcs.write().unwrap();
+        let mut own = vec![];
         // a `load()`ed function is private here too: it is already known as its own module's
         for name in names {
             let Ok((v, _)) = frozen.get_any_visibility(name.as_str()) else { continue };
-            // SAFETY: loaded modules live as long as the engine
+            // SAFETY: a module outlives the functions known of it (`release`)
             let v = unsafe { v.unchecked_frozen_value() };
-            if v.to_value().get_type() == "function" {
+            let id = v.to_value().identity();
+            if v.to_value().get_type() == "function" && !funcs.contains_key(&id) {
                 let func = Func::new(path.to_path_buf(), name.as_str().to_string());
                 let _ = func.value.set(v);
-                funcs.entry(v.to_value().identity()).or_insert_with(|| Arc::new(func));
+                funcs.insert(id, Arc::new(func));
+                own.push(id);
             }
         }
         drop(funcs);
@@ -303,7 +386,7 @@ impl Engine {
             };
             c.put_module(path, &record);
         }
-        Ok(frozen)
+        Ok(Loaded { module: frozen, funcs: own })
     }
 
     /// The file `dv instantiate` evaluates, as its globals. A module whose globals are data

@@ -81,7 +81,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Instantiate { file, attrs, root, dump } => {
             let file = std::path::absolute(file)?;
             let root = root.as_ref().map(std::path::absolute).transpose()?.unwrap_or_else(|| file.parent().unwrap().to_path_buf());
-            let engine = Engine::new(root, jobs, cache)?;
+            if let Some(dir) = dump {
+                std::fs::create_dir_all(dir)?;
+            }
+            let engine = Engine::new(root, jobs, cache, dump.clone())?;
             let module = engine.load_root(&file)?;
             // `pkgs.*`: every attribute of a lazy set that lists its names
             let attrs = &starlark::environment::Module::with_temp_heap(|m| -> anyhow::Result<Vec<String>> {
@@ -139,12 +142,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 stdout.flush()?;
                 Ok(failed)
             })?;
-            if let Some(dir) = dump {
-                std::fs::create_dir_all(dir)?;
-                for (p, aterm) in engine.registry.aterms() {
-                    std::fs::write(dir.join(p.base_name()), aterm.as_bytes())?;
-                }
-            }
+            engine.dump_cached()?;
             if cli.stats {
                 eprintln!(
                     "tasks: {} evaluated, {} from the cache; {} derivations",

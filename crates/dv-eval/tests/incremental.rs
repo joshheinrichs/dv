@@ -41,7 +41,7 @@ fn run(root: &Path, cache: &Path, names: &[&str]) -> Run {
     std::thread::Builder::new()
         .stack_size(STACK_SIZE)
         .spawn(move || {
-            let e = Engine::new(root.clone(), 2, Some(cache)).unwrap();
+            let e = Engine::new(root.clone(), 2, Some(cache), None).unwrap();
             let m = e.load(&root.join("root.star")).unwrap();
             let drvs = Module::with_temp_heap(|module| {
                 let set = unsafe { m.get("pkgs").unwrap().unchecked_frozen_value() }.to_value();
@@ -52,7 +52,7 @@ fn run(root: &Path, cache: &Path, names: &[&str]) -> Run {
                         let v = r.downcast_ref::<Ref>().unwrap().value().unwrap_or_else(|e| panic!("{n}: {e:#}"));
                         let Some(d) = v.downcast_ref::<Drv>() else { return (n.clone(), v.to_string()) };
                         // its .drv is known to this run even when it came from the cache
-                        assert!(e.registry.drv(&d.drv_path).is_some());
+                        assert!(e.registry.made(&d.drv_path).is_some() || e.registry.drv(&d.drv_path).is_some());
                         (n.clone(), d.drv_path.to_string())
                     })
                     .collect()
