@@ -1,7 +1,9 @@
 # dv
 
-An experimental Nix derivation compiler. 8–87x faster than Nix + nixpkgs, and 1.8–17x
-faster than Nix + repkgs.
+An experimental Nix derivation compiler. 11–137x faster than Nix + nixpkgs, 1.9–23x faster
+than Nix + repkgs, and on large sets about 3.5x less memory than
+[iets](https://github.com/numtide/iets). It evaluates a million synthetic packages in 14 seconds
+and 6GB.
 
 Packages are written in Starlark, and dv compiles them to ordinary Nix store derivations
 (`.drv` files) that the Nix daemon builds as usual. It does not run Nix code, so existing package
@@ -15,17 +17,25 @@ sets have to be rewritten in Starlark.
 
 Measured as the time to evaluate packages to their `.drv` files:
 
-- **vs Nix + nixpkgs**, the same 177 packages: 8x for a single package (jq), 66x for all 177,
-  87x with dv's cache. Much of this is repkgs' design rather than dv: nixpkgs' versions of the
-  same packages have 8–20x larger build graphs. Per derivation, dv is 2–3.3x faster.
-- **vs Nix + repkgs**, the identical `.drv` files: 1.8x on one thread, up to 8x on all cores,
-  up to 17x with dv's cache. The gains grow with the size of the package set.
+- **vs Nix + nixpkgs**, the same 177 packages: 11x for a single package (jq), 86x for all 177,
+  137x with dv's cache. Much of this is repkgs' design rather than dv: nixpkgs' versions of the
+  same packages have 8–20x larger build graphs. Per derivation, dv is 2.6–4.3x faster.
+- **vs Nix + repkgs**, the identical `.drv` files: 1.9x on one thread, up to 10x on all cores,
+  up to 23x with dv's cache. The last two grow with the size of the package set.
+- **Memory**: about 6KB per package, against about 20KB for iets, the fastest Nix evaluator
+  here. dv frees a package once it is evaluated, so one process gets through a large set without
+  the worker restarts that `nix-eval-jobs` and `iets eval-jobs` need to stay within memory.
 
 ## What Starlark gives a package set
 
 - **Frozen values, parallel for free.** A Starlark module freezes once it is loaded. Threads
   share it without locks, so packages evaluate in parallel on every core. Nix values are thunks
   that any thread may be forcing at the same time.
+- **An evaluation graph that can be thrown away.** Each package is evaluated in a heap of its
+  own, to a plain value with no thunk pointing back into it. Once it is done, dv keeps the
+  result and drops the whole heap, with nothing to trace. In Nix, any value can hold thunks into
+  the rest of the graph, and the package set still reaches every package it has evaluated. Nix
+  has to garbage collect, which frees only what nothing reaches. iets has to start a new process.
 - **A cache that knows what each package read.** Loads are explicit and evaluation is
   deterministic. dv records every file, directory and dependency a package reads, and skips the
   package next time if none of it changed. Editing one package re-evaluates that package, and
@@ -57,9 +67,9 @@ The 177 packages that repkgs and nixpkgs both have, paired by repkgs'
 |---|---|---|---|---|---|
 | nixpkgs | Nix 2.35 | 8,839 | 1.43s | 162µs | 662MB |
 | repkgs | Nix 2.35 | 440 | 62ms | 141µs | 69MB |
-| dvpkgs | dv, one thread | 440 | 35ms | 79µs | 57MB |
-| dvpkgs | dv, all cores | 440 | 22ms | 49µs | 135MB |
-| dvpkgs | dv, cached | 440 | 16ms | 37µs | 72MB |
+| dvpkgs | dv, one thread | 440 | 28ms | 63µs | 54MB |
+| dvpkgs | dv, all cores | 440 | 17ms | 38µs | 135MB |
+| dvpkgs | dv, cached | 440 | 10ms | 24µs | 73MB |
 
 jq alone:
 
@@ -67,7 +77,7 @@ jq alone:
 |---|---|---|---|---|
 | nixpkgs | Nix 2.35 | 636 | 105ms | 132MB |
 | repkgs | Nix 2.35 | 76 | 32ms | 62MB |
-| dvpkgs | dv | 76 | 13ms | 38MB |
+| dvpkgs | dv | 76 | 9ms | 38MB |
 
 For one package, startup and the shared toolchain dominate, so time per derivation means little
 there. nixpkgs' 8,839 derivations include 564 for its stdenv; the rest are the packages' own
@@ -87,38 +97,59 @@ xychart-beta
     title "10,199 packages to .drv paths (ms, lower is better)"
     x-axis ["Nix", "Det. Nix ×16", "iets ×1", "iets ×8", "iets warm", "iets edited", "dv ×1", "dv ×16", "dv warm", "dv edited"]
     y-axis "ms" 0 --> 1200
-    bar [1050, 270, 541, 188, 9, 206, 610, 134, 62, 62]
+    bar [1050, 270, 430, 109, 7, 129, 539, 100, 46, 47]
 ```
 
 | | threads | cold | warm, nothing changed | after editing one package | peak memory, cold |
 |---|---|---|---|---|---|
 | repkgs, Nix 2.35 | 1 | 1.05s | | | 279MB |
 | repkgs, Determinate Nix 3.23 | 16 | 0.27s | | | ~420MB |
-| repkgs, [iets](https://github.com/numtide/iets) 0.2 | 1 | 0.54s | | | 254MB |
-| repkgs, iets 0.2 | 8 | 0.19s | 9ms | 206ms | 604MB |
-| dvpkgs, dv | 1 | 0.61s | | | 306MB |
-| dvpkgs, dv | 16 | 0.13s | 62ms | 62ms | 381MB |
+| repkgs, iets 0.5.1 | 1 | 0.43s | | | 243MB |
+| repkgs, iets 0.5.1 | 8 | 0.11s | 7ms | 129ms | 487MB |
+| dvpkgs, dv | 1 | 0.54s | | | 130MB |
+| dvpkgs, dv | 8 | 0.11s | | | 179MB |
+| dvpkgs, dv | 16 | 0.10s | 46ms | 47ms | 209MB |
 
 - **Determinate Nix** evaluates in parallel (`--eval-cores`, `nix eval --json`). It scales
   about 4x on 8 cores but has no cache, so every run is a cold run.
-- **iets** is a Nix evaluator in Rust. On one core it is faster than dv. It is fastest at 8
-  workers and slower at 16.
+- **iets** is a Nix evaluator in Rust. On one core it is faster than dv, and on 8 it is as
+  fast. It gains nothing from 16.
 - **iets's cache** is one entry for the whole evaluation. It checks each file it read with
   `lstat` and rehashes only on a metadata change, which makes a run with nothing changed
-  cost 9ms. After an edit the entry is invalid and everything is evaluated again.
+  cost 7ms. After an edit the entry is invalid and everything is evaluated again.
 - **dv's cache** has one entry per package and rehashes content to validate it. It is slower
   when nothing changed, but after an edit it evaluates only that package.
 - iets and Nix agree on 10,166 of the 10,199 paths. The other 33 use `builder-rpc-v0`.
   For those, iets follows [NixOS/nix#16459](https://github.com/NixOS/nix/pull/16459), which
   repkgs is written for, and leaves the outputs out of the environment. Nix 2.35 and dv do
   not.
-- repkgs builds its package list serially. About 100ms of that is 10k `builtins.pathExists`
-  checks, which don't speed up with threads, even under `builtins.parallel`.
+- repkgs builds its package list serially. In Nix, about 100ms of that is 10k
+  `builtins.pathExists` checks, which don't speed up with threads, even under `builtins.parallel`.
+
+### As the set grows
+
+The same set with 10 and 100 times as many variants, cold, on 8 threads:
+
+| packages | dv | peak memory | iets 0.5.1 | peak memory |
+|---|---|---|---|---|
+| 10,199 | 0.11s | 179MB | 0.11s | 487MB |
+| 100,199 | 1.1s | 640MB | 1.5s | 2.3GB |
+| 1,000,199 | 14s | 6.1GB | 32s, four processes in turn | 5.8GB each |
+
+- **dv** keeps each package's result and the inputs, output names and hash of its derivations.
+- **iets** frees nothing until it exits. In one process, a million packages would take about
+  20GB, going by the smaller sets. To stay within the memory dv uses, it runs here as four processes, one after the other,
+  each with 8 threads and a quarter of the packages. Each lists the whole set again, which
+  takes about 3s.
 
 ### Method
 
 Every run evaluates read-only to `.drv` paths, writing nothing to the store. Times are the mean
-of 5 runs. [bench/scale](bench/scale) runs the Nix and dv side of the 10,199-package set.
+of at least 5 runs, or of at least 2 for the sets above 10,199 packages, with the package files
+already in the page cache. The edit changes a configure flag of one jq variant.
+[bench/scale](bench/scale) runs the Nix and dv side of the 10,199-package set. iets runs as
+`iets eval`, and for the larger sets as `iets eval-jobs --no-instantiate --max-memory-size 0`,
+which is faster there; the four processes are `--chunks 4 --chunk-depth 1`.
 nixpkgs is the revision repkgs pins,
 [02f5696](https://github.com/NixOS/nixpkgs/commit/02f5696b0e6097e589076d886b317b83ff0437d7),
 with no overlays. Memory is peak RSS from GNU time. Machine: AMD Ryzen 7 9800X3D (8 cores, 16
@@ -126,11 +157,11 @@ threads).
 
 ## Findings
 
-Nix evaluation can be fast. iets evaluates repkgs 2x faster than Nix on one core, faster than
-dv evaluates the same packages in Starlark, and caches a whole evaluation down to 9ms. A
-faster evaluator, a new language included, is worth about 2x on one core. dv's design adds
-better scaling across cores and per-package caching, which make an edit cheap. That is useful,
-but it is not the order of magnitude.
+Nix evaluation can be fast. iets evaluates repkgs 2.4x faster than Nix on one core, faster than
+dv evaluates the same packages in Starlark. It scales across cores as well as dv, and caches a
+whole evaluation down to 7ms. A faster evaluator, a new language included, is worth about 2x on
+one core. dv's design adds per-package caching, which makes an edit cheap, and on large
+sets needs under a third of iets's memory. That is useful, but it is not the order of magnitude.
 
 The order of magnitude is in the package set. For the same 177 packages, nixpkgs makes Nix
 evaluate 8,839 derivations; repkgs makes it evaluate 440. Per derivation, Nix costs about the
