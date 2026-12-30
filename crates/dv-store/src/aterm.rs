@@ -1,6 +1,6 @@
 //! Parsing `.drv` ATerm, the inverse of [`Derivation::unparse`].
 
-use crate::derivation::{Derivation, InputNode, Output};
+use crate::derivation::{Derivation, Escaped, InputNode, Output};
 use crate::hash::{Algo, Hash};
 use crate::path::{Method, StorePath};
 
@@ -59,6 +59,21 @@ impl<'a> P<'a> {
         }
         self.i += 1;
         String::from_utf8(out).or_else(|_| self.err("not UTF-8"))
+    }
+
+    /// A string as it is written, escapes and all.
+    fn escaped(&mut self) -> R<Escaped> {
+        self.expect("\"")?;
+        let start = self.i;
+        while !self.peek(b'"') {
+            self.i += if self.peek(b'\\') { 2 } else { 1 };
+            if self.i >= self.s.len() {
+                return self.err("unterminated string");
+            }
+        }
+        let s = std::str::from_utf8(&self.s[start..self.i]).or_else(|_| self.err("not UTF-8"))?;
+        self.i += 1;
+        Ok(Escaped(s.to_string()))
     }
 
     fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
@@ -173,20 +188,17 @@ pub fn parse(name: &str, s: &str) -> R<Derivation> {
     p.expect(",")?;
     drv.args = p.list(P::string)?;
     p.expect(",")?;
-    for (k, v) in p.list(|p| {
+    p.list(|p| {
         p.expect("(")?;
         let k = p.string()?;
         p.expect(",")?;
-        let v = p.string()?;
-        p.expect(")")?;
-        Ok((k, v))
-    })? {
         if k == "__json" {
-            drv.structured_attrs = Some(v);
+            drv.structured_attrs = Some(p.escaped()?);
         } else {
-            drv.env.insert(k, v);
+            drv.env.insert(k, p.string()?);
         }
-    }
+        p.expect(")")
+    })?;
     p.expect(")")?;
     if p.i != p.s.len() {
         return p.err("trailing data");

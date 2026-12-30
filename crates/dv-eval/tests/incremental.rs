@@ -152,3 +152,30 @@ fn cached_equals_fresh() {
     let cold = run(root, &tmp.path().join("cold"), &["e"]);
     assert_eq!(warm.drvs, cold.drvs);
 }
+
+/// `read_dir(having = …)`: a task depends on which entries have the file, not on the others.
+#[test]
+fn filtered_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, cache) = (&tmp.path().join("src"), tmp.path().join("cache"));
+    write(root, "root.star", ROOT);
+    write(root, "call.star", CALL);
+    write(root, "pkgs/names.star", &pkg("    return \" \".join(read_dir(\"//tree\", having = \"x\"))"));
+    write(root, "tree/file", "");
+    // enough to be split between threads
+    for i in 0..1200 {
+        write(root, &format!("tree/{i:04}/{}", if i % 3 == 0 { "x" } else { "y" }), "");
+    }
+    let names = |n: usize| format!("{:?}", (0..n).step_by(3).map(|i| format!("{i:04}")).collect::<Vec<_>>().join(" "));
+
+    let r1 = run(root, &cache, &["names"]);
+    assert_eq!((r1.evaluated, r1.drvs[0].1.as_str()), (1, names(1200).as_str()));
+
+    write(root, "tree/1201/y", "");
+    let r2 = run(root, &cache, &["names"]);
+    assert_eq!((r2.evaluated, r2.cached), (0, 1), "an entry without the file");
+
+    write(root, "tree/1200/x", "");
+    let r3 = run(root, &cache, &["names"]);
+    assert_eq!((r3.evaluated, r3.drvs[0].1.as_str()), (1, names(1201).as_str()));
+}

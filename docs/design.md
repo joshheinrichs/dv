@@ -83,7 +83,7 @@ While a task runs, everything it reads goes into its *trace*, in the order it wa
 | input | recorded as | still holds if |
 |---|---|---|
 | the code: the set function's module, functions among the args, `load_module` | the module's closure hash: its source, its loads' closures, what its top level read | the closure hash is the same |
-| `read_file`, `read_dir`, `path_exists` | content hash, listing hash, the answer | the same again |
+| `read_file`, `read_dir`, `path_exists` | content hash, listing hash (after `having`), the answer | the same again |
 | `path(p, filter)` | the NAR hash, and the filter's answer for each entry | re-hashing with the recorded answers gives the same NAR; any entry the filter was never asked about invalidates |
 | `store_path` | the path | it's still there |
 | `pkgs.x` | the task and its result fingerprint | that task, validated or re-run, has the same fingerprint |
@@ -110,7 +110,7 @@ work belongs in tasks.
 
 ## Writing to the store
 
-`derivation()` and `path()` compute paths without touching the store. The objects are
-queued, and once evaluation finishes dv writes those the daemon doesn't have yet. It does
-this over the worker protocol, in dependency order, starting with one `QueryValidPaths`.
-`--dry-run` skips the write.
+`derivation()` and `path()` compute paths without touching the store, and `dv instantiate`
+writes nothing to it. Writing will be something you ask for, and isn't built yet: once
+evaluation finishes, dv would send the objects the daemon doesn't have over the worker
+protocol, in dependency order, starting with one `QueryValidPaths`.

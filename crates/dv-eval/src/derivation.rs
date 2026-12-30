@@ -5,7 +5,7 @@
 use crate::context::{Collected, Ctx, Registry};
 use anyhow::{Context, bail};
 use dv_store::path::{check_name, hash_placeholder, render_placeholder, unknown_ca_output};
-use dv_store::{Algo, Derivation, Hash, HashModulo, Method, Output, StorePath};
+use dv_store::{Algo, Derivation, Escaped, Hash, HashModulo, Method, Output, StorePath};
 use serde_json::Value as J;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,7 +71,7 @@ impl ModuloCache {
 /// `json`: the structured attrs already written (keys sorted, `__structuredAttrs`,
 /// `__contentAddressed`, `__impure`, `args` and `__ignoreNulls` left out), when `attrs` holds
 /// only what the derivation itself reads.
-pub fn instantiate(attrs: &BTreeMap<String, J>, json: Option<String>, reg: &Registry, modulo: &ModuloCache) -> anyhow::Result<Instantiated> {
+pub fn instantiate(attrs: &BTreeMap<String, J>, json: Option<Escaped>, reg: &Registry, modulo: &ModuloCache) -> anyhow::Result<Instantiated> {
     let name = string(attrs.get("name").context("required attribute 'name' missing")?, "name")?;
     check_name(name).map_err(|e| anyhow::anyhow!("invalid derivation name: {e}"))?;
     let r = instantiate_inner(name, attrs, json, reg, modulo);
@@ -81,7 +81,7 @@ pub fn instantiate(attrs: &BTreeMap<String, J>, json: Option<String>, reg: &Regi
 fn instantiate_inner(
     name: &str,
     attrs: &BTreeMap<String, J>,
-    json_text: Option<String>,
+    json_text: Option<Escaped>,
     reg: &Registry,
     modulo: &ModuloCache,
 ) -> anyhow::Result<Instantiated> {
@@ -148,7 +148,7 @@ fn instantiate_inner(
                 _ => {
                     let s = coerce(v)?;
                     if key == "__json" {
-                        drv.structured_attrs = Some(s);
+                        drv.structured_attrs = Some(Escaped::new(&s));
                         return Ok(());
                     }
                     match key.as_str() {
@@ -170,7 +170,7 @@ fn instantiate_inner(
     if structured {
         drv.structured_attrs = Some(match json_text {
             Some(t) => t,
-            None => serde_json::to_string(&J::Object(json))?,
+            None => Escaped::new(&serde_json::to_string(&J::Object(json))?),
         });
     }
 
@@ -186,7 +186,7 @@ fn instantiate_inner(
         reg.scan(v, &mut ctx);
     }
     if let Some(j) = &drv.structured_attrs {
-        reg.scan(j, &mut ctx);
+        reg.scan(&j.0, &mut ctx);
     }
     for d in &std::mem::take(&mut ctx.deep) {
         deep_closure(reg, d, &mut ctx);
@@ -245,7 +245,6 @@ fn instantiate_inner(
     let (drv_path, aterm) = drv.drv_path()?;
     crate::prof::detail("inst: aterm+hash", t);
     let t = crate::prof::now();
-    let aterm: Arc<str> = Arc::from(aterm);
     let paths = register(reg, &drv_path, &drv, aterm.clone())?;
     crate::prof::detail("inst: register", t);
     Ok(Instantiated { drv_path, name: std::mem::take(&mut drv.name), outputs: paths, output_order: outputs, aterm })

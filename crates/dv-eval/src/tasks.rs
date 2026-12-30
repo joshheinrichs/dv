@@ -13,6 +13,7 @@
 use crate::cache::{CtxJ, Entry};
 use crate::data::{Data, Func, Mode};
 use crate::engine::{Engine, Loader};
+use crate::globals::{list_dir, list_dir_having};
 use crate::trace::{Input, Trace, dir_hash, file_hash, tree_hash};
 use dv_store::StorePath;
 use starlark::environment::Module;
@@ -43,13 +44,15 @@ pub struct Done {
     pub fingerprint: Arc<str>,
 }
 
-pub type TaskResult = Result<Arc<Done>, Arc<str>>;
+/// What a task made. It lives as long as its task: forcing one lends it.
+pub type TaskResult<'t> = Result<&'t Done, Arc<str>>;
 
 enum State {
     New,
     Queued,
     Running(ThreadId),
-    Done(TaskResult),
+    /// `result` is set
+    Done,
 }
 
 pub struct Task {
@@ -58,19 +61,18 @@ pub struct Task {
     state: Mutex<State>,
     done: Condvar,
     /// the result once there is one: read without the state lock, as most forces are of done tasks
-    result: std::sync::OnceLock<TaskResult>,
+    result: std::sync::OnceLock<Result<Done, Arc<str>>>,
 }
 
 impl LazySet {
     pub fn task(self: &Arc<Self>, name: &str) -> Arc<Task> {
-        self.tasks
-            .lock()
-            .unwrap()
-            .entry(name.to_string())
-            .or_insert_with(|| {
-                Arc::new(Task { set: self.clone(), name: name.into(), state: Mutex::new(State::New), done: Condvar::new(), result: Default::default() })
-            })
-            .clone()
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.get(name) {
+            return t.clone();
+        }
+        let t = Arc::new(Task { set: self.clone(), name: name.into(), state: Mutex::new(State::New), done: Condvar::new(), result: Default::default() });
+        tasks.insert(name.to_string(), t.clone());
+        t
     }
 }
 
@@ -90,7 +92,7 @@ impl Task {
 
     /// The value, computing it here if nobody has started. Recorded as an input of the frame
     /// that asked.
-    pub fn force(self: &Arc<Self>) -> TaskResult {
+    pub fn force(self: &Arc<Self>) -> TaskResult<'_> {
         let r = self.force_unrecorded();
         if let Ok(d) = &r {
             // a package reads the same dependency many times: recorded once
@@ -106,16 +108,20 @@ impl Task {
         r
     }
 
-    fn force_unrecorded(self: &Arc<Self>) -> TaskResult {
-        if let Some(r) = self.result.get() {
-            return r.clone();
+    fn made(&self) -> Option<TaskResult<'_>> {
+        self.result.get().map(|r| r.as_ref().map_err(Arc::clone))
+    }
+
+    fn force_unrecorded(self: &Arc<Self>) -> TaskResult<'_> {
+        if let Some(r) = self.made() {
+            return r;
         }
         let me = thread::current().id();
         let engine = self.engine();
         loop {
             let mut st = self.state.lock().unwrap();
             match &*st {
-                State::Done(r) => return r.clone(),
+                State::Done => return self.made().expect("a done task's result"),
                 State::New | State::Queued => {
                     *st = State::Running(me);
                     break;
@@ -135,11 +141,10 @@ impl Task {
                 }
             }
         }
-        let r = self.compute(&engine);
-        let _ = self.result.set(r.clone());
-        *self.state.lock().unwrap() = State::Done(r.clone());
+        let _ = self.result.set(self.compute(&engine));
+        *self.state.lock().unwrap() = State::Done;
         self.done.notify_all();
-        r
+        self.made().expect("just set")
     }
 
     fn running_on(&self) -> Option<ThreadId> {
@@ -149,7 +154,7 @@ impl Task {
         }
     }
 
-    fn compute(self: &Arc<Self>, engine: &Arc<Engine>) -> TaskResult {
+    fn compute(self: &Arc<Self>, engine: &Arc<Engine>) -> Result<Done, Arc<str>> {
         let p = crate::prof::span(crate::prof::Phase::Validate);
         let valid = engine.cache.as_ref().and_then(|c| c.get_entry(&self.set.id, &self.name, engine)).filter(|e| self.still_valid(engine, e));
         drop(p);
@@ -158,7 +163,7 @@ impl Task {
             match self.restore(engine, &entry) {
                 Ok(d) => {
                     engine.stats.cached.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Arc::new(d));
+                    return Ok(d);
                 }
                 Err(e) => log::debug!("{}: cache entry unusable: {e:#}", self.display()),
             }
@@ -194,7 +199,7 @@ impl Task {
         Ok(Done { value: frozen.owned_extra_value().expect("result"), fingerprint: entry.fingerprint.as_str().into() })
     }
 
-    fn run(self: &Arc<Self>, engine: &Arc<Engine>) -> TaskResult {
+    fn run(self: &Arc<Self>, engine: &Arc<Engine>) -> Result<Done, Arc<str>> {
         STACK.with(|s| s.borrow_mut().push(Frame { task: Some(self.clone()), pending: None, trace: Some(Trace::default()) }));
         let p = crate::prof::span(crate::prof::Phase::Task);
         let r = self.call(engine);
@@ -221,7 +226,7 @@ impl Task {
             let entry = Entry { display: self.display(), fingerprint: fingerprint.clone(), ctx: engine.contexts_of(&data), result: data, trace };
             cache.put_entry(&self.set.id, &self.name, &entry);
         }
-        Ok(Arc::new(Done { value, fingerprint: fingerprint.into() }))
+        Ok(Done { value, fingerprint: fingerprint.into() })
     }
 
     fn call(&self, engine: &Arc<Engine>) -> anyhow::Result<OwnedFrozenValue> {
@@ -402,11 +407,13 @@ impl Pool {
 }
 
 /// Force all of `tasks`, in parallel where the pool has threads free.
-pub fn force_all(engine: &Engine, tasks: &[Arc<Task>]) -> Vec<TaskResult> {
+pub fn force_all<'t>(engine: &Engine, tasks: &'t [Arc<Task>]) -> Vec<TaskResult<'t>> {
     let mut queued = 0;
-    {
+    // most are done already: seen without a lock
+    let open: Vec<_> = tasks.iter().skip(1).filter(|t| t.result.get().is_none()).collect();
+    if !open.is_empty() {
         let mut q = engine.pool.queue.lock().unwrap();
-        for t in tasks.iter().skip(1) {
+        for t in open {
             let mut st = t.state.lock().unwrap();
             if matches!(*st, State::New) {
                 *st = State::Queued;
@@ -504,7 +511,8 @@ pub(crate) fn input_holds(engine: &Arc<Engine>, i: &Input) -> bool {
         Input::Module { path, closure } => engine.module_closure(path).as_ref() == Some(closure),
         Input::File { path, hash } => file_hash(path) == *hash,
         Input::Exists { path, exists } => std::fs::symlink_metadata(path).is_ok() == *exists,
-        Input::Dir { path, hash } => crate::globals::list_dir(path).is_ok_and(|l| dir_hash(&l) == *hash),
+        Input::Dir { path, having: None, hash } => list_dir(path).is_ok_and(|l| dir_hash(&l) == *hash),
+        Input::Dir { path, having: Some(file), hash } => list_dir_having(path, file, engine.jobs).is_ok_and(|l| dir_hash(&l) == *hash),
         Input::Tree { path, decisions, nar } => tree_hash(path, decisions.as_ref()).as_ref() == Some(nar),
         Input::StorePath { path } => std::path::Path::new(path).exists(),
         Input::Task { set, name, fingerprint } => engine.set_by_id(set).is_ok_and(|s| match s.task(name).force_unrecorded() {

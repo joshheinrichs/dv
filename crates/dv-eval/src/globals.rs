@@ -9,7 +9,7 @@ use crate::values::{Attrs, Drv, LazyAttrs, Partial, Poison, Ref, outputs_in_orde
 use anyhow::{Context, bail};
 use dv_store::nar::{self, FileType};
 use dv_store::path::{Method, hash_placeholder, make_fixed_output_path, render_placeholder, unknown_derivation};
-use dv_store::{Hash, StorePath};
+use dv_store::{Escaped, Hash, StorePath};
 use serde_json::Value as J;
 use starlark::environment::{Globals, GlobalsBuilder, LibraryExtension};
 use starlark::eval::Evaluator;
@@ -21,18 +21,42 @@ use starlark::values::structs::{AllocStruct, StructRef};
 use starlark::values::tuple::{TupleRef, UnpackTuple};
 use starlark::values::{Heap, Value, ValueLike};
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A directory's entries and their types, as `read_dir` returns them.
 pub fn list_dir(p: &Path) -> std::io::Result<BTreeMap<String, &'static str>> {
-    let mut entries = BTreeMap::new();
-    for e in std::fs::read_dir(p)? {
-        let e = e?;
-        let ty = FileType::of(&std::fs::symlink_metadata(e.path())?);
-        entries.insert(e.file_name().to_string_lossy().into_owned(), ty.name());
+    std::fs::read_dir(p)?
+        .map(|e| e.and_then(|e| Ok((e.file_name().to_string_lossy().into_owned(), FileType::of(e.file_type()?).name()))))
+        .collect()
+}
+
+fn exists(p: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(e),
     }
-    Ok(entries)
+}
+
+/// [`list_dir`], only the entries with a `file` in them. A package set asks this of every
+/// package before anything else can start: `jobs` threads share the work.
+pub fn list_dir_having(p: &Path, file: &str, jobs: usize) -> std::io::Result<BTreeMap<String, &'static str>> {
+    let entries: Vec<_> = list_dir(p)?.into_iter().collect();
+    let check = |es: &[(String, &'static str)]| -> std::io::Result<Vec<bool>> { es.iter().map(|(n, _)| exists(&p.join(n).join(file))).collect() };
+    // not worth a thread for fewer
+    let share = entries.len().div_ceil(jobs.max(1)).max(500);
+    let (mine, rest) = entries.split_at(share.min(entries.len()));
+    let kept = std::thread::scope(|s| {
+        let others: Vec<_> = rest.chunks(share).map(|es| s.spawn(move || check(es))).collect();
+        let mut kept = check(mine)?;
+        for o in others {
+            kept.extend(o.join().expect("no panic")?);
+        }
+        Ok::<_, std::io::Error>(kept)
+    })?;
+    Ok(entries.into_iter().zip(kept).filter(|(_, k)| *k).map(|(e, _)| e).collect())
 }
 
 pub fn globals() -> Globals {
@@ -63,7 +87,8 @@ fn here(eval: &Evaluator) -> PathBuf {
 
 fn resolve(eval: &Evaluator, p: &str) -> PathBuf {
     let e = &ctx(eval).engine;
-    let p = e.resolve(&here(eval), p);
+    let dir = if p.starts_with("//") { PathBuf::new() } else { here(eval) };
+    let p = e.resolve(&dir, p);
     match normalize(&p) {
         std::borrow::Cow::Borrowed(_) => p,
         std::borrow::Cow::Owned(n) => n,
@@ -120,10 +145,10 @@ pub fn to_data(v: Value) -> anyhow::Result<J> {
     bail!("a {} cannot be passed to a derivation", v.get_type())
 }
 
-/// `s` as a JSON string, escaped as serde_json (and nlohmann, which Nix uses) do. Runs without
-/// anything to escape are copied whole.
+/// `s` as a JSON string, escaped as serde_json (and nlohmann, which Nix uses) do, and that
+/// escaped again as in a `.drv` ([`Escaped`]).
 fn json_str(out: &mut String, s: &str) {
-    out.push('"');
+    out.push_str("\\\"");
     // runs without anything to escape are copied whole: `"` `\` and newlines found with a
     // vectorised search, the rarer control characters with a fold over each run
     let b = s.as_bytes();
@@ -137,26 +162,27 @@ fn json_str(out: &mut String, s: &str) {
         let i = start + off;
         out.push_str(&s[start..i]);
         match b[i] {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            0x08 => out.push_str("\\b"),
-            0x0c => out.push_str("\\f"),
+            b'"' => out.push_str(r#"\\\""#),
+            b'\\' => out.push_str(r"\\\\"),
+            b'\n' => out.push_str(r"\\n"),
+            b'\r' => out.push_str(r"\\r"),
+            b'\t' => out.push_str(r"\\t"),
+            0x08 => out.push_str(r"\\b"),
+            0x0c => out.push_str(r"\\f"),
             c => {
                 use std::fmt::Write;
-                let _ = write!(out, "\\u{c:04x}");
+                let _ = write!(out, r"\\u{c:04x}");
             }
         }
         start = i + 1;
     }
     out.push_str(&s[start..]);
-    out.push('"');
+    out.push_str("\\\"");
 }
 
-/// A Starlark value as JSON, written straight into `out`: what `to_data` and serde_json would
-/// make of it, without the tree in between. Object keys sorted; derivations as their `out`.
+/// A Starlark value as JSON, written straight into `out` as it goes into the `.drv`: what
+/// `to_data`, serde_json and [`Escaped::new`] would make of it, in one pass. Object keys sorted;
+/// derivations as their `out`.
 fn write_json(out: &mut String, v: Value) -> anyhow::Result<()> {
     if v.is_none() {
         out.push_str("null");
@@ -308,7 +334,7 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
         let structured = flag("__structuredAttrs");
         let ignore_nulls = flag("__ignoreNulls");
         let mut attrs = BTreeMap::new();
-        let mut json = structured.then(|| String::with_capacity(4096));
+        let mut json = structured.then(|| String::with_capacity(8192));
         let mut rest = vec![];
         for (k, v) in kwargs.iter() {
             let k = k.unpack_str().expect("kwargs are strings");
@@ -336,7 +362,7 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
         crate::prof::detail("drv: json", t);
         let t = crate::prof::now();
         let e = &ctx(eval).engine;
-        let i = instantiate(&attrs, json, &e.registry, &e.modulo)?;
+        let i = instantiate(&attrs, json.map(Escaped), &e.registry, &e.modulo)?;
         crate::prof::detail("drv: instantiate", t);
         record_drv(&i.drv_path);
         if let Some(c) = &e.cache {
@@ -565,10 +591,20 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
     }
 
     /// `builtins.readDir`: name -> "regular" | "directory" | "symlink" | "unknown", sorted.
-    fn read_dir<'v>(#[starlark(require = pos)] p: &str, eval: &mut Evaluator<'v, '_, '_>) -> anyhow::Result<Value<'v>> {
+    /// `having`: only the entries with a file of that name in them.
+    fn read_dir<'v>(
+        #[starlark(require = pos)] p: &str,
+        #[starlark(require = named, default = NoneOr::None)] having: NoneOr<&str>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Value<'v>> {
         let abs = resolve(eval, p);
-        let entries = list_dir(&abs).with_context(|| format!("reading {}", abs.display()))?;
-        record(Input::Dir { path: abs, hash: dir_hash(&entries) });
+        let having = having.into_option();
+        let entries = match having {
+            Some(file) => list_dir_having(&abs, file, ctx(eval).engine.jobs),
+            None => list_dir(&abs),
+        }
+        .with_context(|| format!("reading {}", abs.display()))?;
+        record(Input::Dir { path: abs, having: having.map(String::from), hash: dir_hash(&entries) });
         Ok(eval.heap().alloc(AllocDict(entries)))
     }
 

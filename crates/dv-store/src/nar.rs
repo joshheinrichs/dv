@@ -24,8 +24,7 @@ impl FileType {
         }
     }
 
-    pub fn of(m: &fs::Metadata) -> FileType {
-        let t = m.file_type();
+    pub fn of(t: fs::FileType) -> FileType {
         if t.is_symlink() {
             FileType::Symlink
         } else if t.is_dir() {
@@ -59,7 +58,7 @@ fn dump_node(path: &Path, w: &mut impl Write, filter: &mut Filter) -> io::Result
     let meta = fs::symlink_metadata(path)?;
     str(w, b"(")?;
     str(w, b"type")?;
-    match FileType::of(&meta) {
+    match FileType::of(meta.file_type()) {
         FileType::Regular => {
             str(w, b"regular")?;
             if meta.permissions().mode() & 0o100 != 0 {
@@ -86,7 +85,7 @@ fn dump_node(path: &Path, w: &mut impl Write, filter: &mut Filter) -> io::Result
             names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
             for name in names {
                 let child = path.join(&name);
-                let ty = FileType::of(&fs::symlink_metadata(&child)?);
+                let ty = FileType::of(fs::symlink_metadata(&child)?.file_type());
                 if !filter(&child, ty)? {
                     continue;
                 }

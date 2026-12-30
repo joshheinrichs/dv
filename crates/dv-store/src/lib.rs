@@ -7,6 +7,6 @@ pub mod hash;
 pub mod nar;
 pub mod path;
 
-pub use derivation::{Derivation, HashModulo, InputNode, Output};
+pub use derivation::{Derivation, Escaped, HashModulo, InputNode, Output};
 pub use hash::{Algo, Hash};
 pub use path::{Method, StorePath};

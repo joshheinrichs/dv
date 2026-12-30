@@ -215,9 +215,13 @@ impl<'a, 's> Enc<'a, 's> {
                 self.path(path);
                 self.b(*exists);
             }
-            Input::Dir { path, hash } => {
+            Input::Dir { path, having, hash } => {
                 self.out.push(3);
                 self.path(path);
+                self.b(having.is_some());
+                if let Some(h) = having {
+                    self.sym(h);
+                }
                 self.hash(hash);
             }
             Input::Tree { path, decisions, nar } => {
@@ -457,7 +461,11 @@ impl<'a> Dec<'a> {
             0 => Input::Module { path: self.path()?, closure: self.hash()? },
             1 => Input::File { path: self.path()?, hash: self.hash()? },
             2 => Input::Exists { path: self.path()?, exists: self.b()? },
-            3 => Input::Dir { path: self.path()?, hash: self.hash()? },
+            3 => {
+                let path = self.path()?;
+                let having = if self.b()? { Some(self.sym()?.to_string()) } else { None };
+                Input::Dir { path, having, hash: self.hash()? }
+            }
             4 => {
                 let path = self.path()?;
                 let decisions = if self.b()? {

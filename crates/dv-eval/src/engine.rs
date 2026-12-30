@@ -37,6 +37,7 @@ pub struct Stats {
 pub struct Engine {
     /// what `//` in `load()` and in paths means
     pub root: PathBuf,
+    pub jobs: usize,
     /// built when a module is first evaluated: starlark-rust parses every builtin's docs to build
     /// it, milliseconds a run that only reads the cache does not need
     globals: OnceLock<Globals>,
@@ -110,6 +111,7 @@ impl Engine {
         let cache = cache.map(Cache::open).transpose().context("opening the cache")?.map(Arc::new);
         let e = Arc::new(Engine {
             root,
+            jobs,
             globals: OnceLock::new(),
             dialect: Dialect { enable_f_strings: true, ..Dialect::Extended },
             registry: Registry::default(),

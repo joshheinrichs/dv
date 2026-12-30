@@ -16,7 +16,7 @@ pub enum Input {
     /// `path_exists`.
     Exists { path: PathBuf, exists: bool },
     /// `read_dir`: the hash of the listing.
-    Dir { path: PathBuf, hash: String },
+    Dir { path: PathBuf, having: Option<String>, hash: String },
     /// `path()`: the NAR hash, and the filter's answer for every entry it was asked about.
     Tree { path: PathBuf, decisions: Option<BTreeMap<PathBuf, bool>>, nar: String },
     /// `store_path()`: that the path is still there.
