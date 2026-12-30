@@ -16,7 +16,7 @@ fn escapes_match_nix() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("escapes.star");
     std::fs::write(&file, FILE).unwrap();
-    let engine = Engine::new(tmp.path().to_path_buf(), 0, None, Some(tmp.path().to_path_buf())).unwrap();
+    let engine = Engine::new(tmp.path().to_path_buf(), 0, None, Some(tmp.path().to_path_buf()), None).unwrap();
     let m = engine.load(&file).unwrap();
     for (name, path) in [
         ("structured", "/nix/store/qg01p2kmr7rzgswz9qsd5drwvzqn5443-escapes.drv"),

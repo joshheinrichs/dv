@@ -3,7 +3,8 @@
 use crate::data::{Data, attrs_of};
 use crate::derivation::instantiate;
 use crate::engine::{EvalCtx, Source, normalize};
-use crate::tasks::{Task, force_all, record, record_drv};
+use crate::tasks::{Task, force_all, record, record_drv, record_keys};
+use crate::context::{Collected, Ctx, Key};
 use crate::trace::{Input, dir_hash};
 use crate::values::{Attrs, Drv, LazyAttrs, Partial, Poison, Ref, outputs_in_order, poisoned};
 use anyhow::{Context, bail};
@@ -365,6 +366,7 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
         let i = instantiate(&attrs, json.map(Escaped), &e.registry, &e.modulo, &|p, aterm| e.write_drv(p, aterm))?;
         crate::prof::detail("drv: instantiate", t);
         record_drv(&i.drv_path);
+        record_keys(&i.keys);
         Ok(Drv {
             name: i.name,
             drv_path: i.drv_path,
@@ -622,7 +624,7 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
         }
         let e = &ctx(eval).engine;
         record(Input::StorePath { path: sp.to_string() });
-        e.registry.register_path(&sp, crate::context::Ctx::Opaque(sp.clone()));
+        e.registry.add(vec![(Key::of_path(&sp), Ctx::Opaque(sp.clone()), None)]);
         Ok(sp.to_string())
     }
 
@@ -634,7 +636,7 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator,
     ) -> anyhow::Result<String> {
         let reg = &ctx(eval).engine.registry;
-        let mut found = crate::context::Collected::default();
+        let mut found = Collected::default();
         reg.scan(drv_out, &mut found);
         let (drv, node) = found.drvs.into_iter().next().context("output_of: not an output of a derivation")?;
         let mut outputs = vec![];
@@ -652,7 +654,9 @@ fn dv_builtins(builder: &mut GlobalsBuilder) {
         let h = Hash { algo: dv_store::Algo::Sha256, bytes: dv_store::hash::Digest::new(&dv_store::hash::nix32_decode(inner, 32).context("output_of: not a placeholder")?) };
         let p = render_placeholder(&unknown_derivation(&h, output));
         outputs.push(output.to_string());
-        reg.register_placeholder(&p, crate::context::Ctx::Built { drv, outputs });
+        let key = Key::of_placeholder(&p);
+        reg.add(vec![(key, Ctx::Built { drv, outputs }, None)]);
+        record_keys(&[key]);
         Ok(p)
     }
 }

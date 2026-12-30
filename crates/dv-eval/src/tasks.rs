@@ -11,6 +11,7 @@
 //! same value does not invalidate its dependents.
 
 use crate::cache::{CtxJ, Entry};
+use crate::context::Key;
 use crate::data::{Data, Func, Mode};
 use crate::engine::{Engine, Loader};
 use crate::globals::{list_dir, list_dir_having};
@@ -18,7 +19,7 @@ use crate::trace::{Input, Trace, dir_hash, file_hash, tree_hash};
 use dv_store::StorePath;
 use starlark::environment::{FrozenModule, Module};
 use starlark::eval::Evaluator;
-use starlark::values::OwnedFrozenValue;
+use starlark::values::{FrozenValue, OwnedFrozenValue};
 use std::cell::RefCell;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::VecDeque;
@@ -40,19 +41,29 @@ pub struct LazySet {
 
 /// A task's value and the fingerprint dependents compare.
 pub struct Done {
-    pub value: OwnedFrozenValue,
-    pub fingerprint: Arc<str>,
+    value: OwnedFrozenValue,
+    fingerprint: Arc<str>,
+    /// what the task added to the registry, to take back if nothing else can mention it
+    pub(crate) keys: Box<[Key]>,
+    /// results `value` points into, if it is not data
+    _uses: Vec<Arc<Done>>,
 }
 
-/// What a task made. It lives as long as its task: forcing one lends it.
-pub type TaskResult<'t> = Result<&'t Done, Arc<str>>;
+/// What a task made. The memory is that of whoever holds it: the task itself may drop it.
+type TaskResult = Result<Arc<Done>, Arc<str>>;
 
 enum State {
+    /// not evaluated yet, or its result was dropped
     New,
     Queued,
     Running(ThreadId),
-    /// `result` is set
-    Done,
+    Done {
+        result: TaskResult,
+        /// another evaluation has seen the result: what that made may mention what this one did
+        asked: bool,
+        /// used since the last sweep
+        used: bool,
+    },
 }
 
 pub struct Task {
@@ -60,8 +71,8 @@ pub struct Task {
     pub name: Arc<str>,
     state: Mutex<State>,
     done: Condvar,
-    /// the result once there is one: read without the state lock, as most forces are of done tasks
-    result: std::sync::OnceLock<Result<Done, Arc<str>>>,
+    /// to be read by whoever started it, who says when it was: not dropped until then
+    wanted: AtomicBool,
 }
 
 impl LazySet {
@@ -70,9 +81,15 @@ impl LazySet {
         if let Some(t) = tasks.get(name) {
             return t.clone();
         }
-        let t = Arc::new(Task { set: self.clone(), name: name.into(), state: Mutex::new(State::New), done: Condvar::new(), result: Default::default() });
+        let t = Arc::new(Task { set: self.clone(), name: name.into(), state: Mutex::new(State::New), done: Condvar::new(), wanted: false.into() });
         tasks.insert(name.to_string(), t.clone());
         t
+    }
+
+    /// Forget the tasks that only the set knows: named but never evaluated, or their results
+    /// dropped. One that is named again starts anew.
+    pub(crate) fn forget_tasks(&self) {
+        self.tasks.lock().unwrap().retain(|_, t| Arc::strong_count(t) > 1);
     }
 }
 
@@ -90,47 +107,56 @@ impl Task {
         self.set.engine.upgrade().expect("engine alive while its tasks run")
     }
 
-    /// The value, computing it here if nobody has started. Recorded as an input of the frame
-    /// that asked.
-    pub fn force(self: &Arc<Self>) -> TaskResult<'_> {
-        let r = self.force_unrecorded();
-        if let Ok(d) = &r {
-            // a package reads the same dependency many times: recorded once
-            let me = Arc::as_ptr(self) as usize;
-            with_trace(|t| {
-                if t.tasks.insert(me) {
-                    // a later run checks this input before anything has made the set: it is found by id
-                    self.engine().persist_set(&self.set);
-                    t.push(Input::Task { set: self.set.id.clone(), name: self.name.clone(), fingerprint: d.fingerprint.clone() });
-                }
-            });
+    /// The value, computing it here if nobody has started. Recorded as an input of the evaluation
+    /// that asked, which holds the result until it ends: the value is good until then.
+    pub fn force(self: &Arc<Self>) -> Result<FrozenValue, Arc<str>> {
+        // SAFETY: the frame, or `pinned`, holds the result
+        let value = |d: &Done| unsafe { d.value.unchecked_frozen_value() };
+        // a package reads the same dependency many times: looked up and recorded once
+        if let Some(v) = STACK.with(|s| s.borrow().last()?.results.get(&self.address()).map(|(_, d)| value(d))) {
+            return Ok(v);
         }
-        r
+        // `None`: outside any evaluation
+        let recorded = STACK.with(|s| s.borrow().last().map(|f| f.trace.is_some()));
+        let d = self.result(recorded != Some(false))?;
+        let v = value(&d);
+        if recorded == Some(true) {
+            // a later run checks this input before anything has made the set: it is found by id
+            self.engine().persist_set(&self.set);
+            record(Input::Task { set: self.set.id.clone(), name: self.name.clone(), fingerprint: d.fingerprint.clone() });
+        }
+        STACK.with(|s| match s.borrow_mut().last_mut() {
+            Some(f) => drop(f.results.insert(self.address(), (self.clone(), d))),
+            None => self.engine().pinned.lock().unwrap().push(d),
+        });
+        Ok(v)
     }
 
-    fn made(&self) -> Option<TaskResult<'_>> {
-        self.result.get().map(|r| r.as_ref().map_err(Arc::clone))
+    fn address(self: &Arc<Self>) -> usize {
+        Arc::as_ptr(self) as usize
     }
 
-    fn force_unrecorded(self: &Arc<Self>) -> TaskResult<'_> {
-        if let Some(r) = self.made() {
-            return r;
-        }
+    /// The result, computing it here if nobody has started. `asks`: another evaluation will see it.
+    fn result(self: &Arc<Self>, asks: bool) -> TaskResult {
         let me = thread::current().id();
-        let engine = self.engine();
-        loop {
+        let engine = loop {
             let mut st = self.state.lock().unwrap();
-            match &*st {
-                State::Done => return self.made().expect("a done task's result"),
+            match &mut *st {
+                State::Done { result, asked, used } => {
+                    *asked |= asks;
+                    *used = true;
+                    return result.clone();
+                }
                 State::New | State::Queued => {
                     *st = State::Running(me);
-                    break;
+                    break self.engine();
                 }
                 State::Running(t) if *t == me => return Err(cycle_error(self)),
                 State::Running(t) => {
                     // no state lock held while the cycle check looks at other tasks
                     let owner = *t;
                     drop(st);
+                    let engine = self.engine();
                     engine.waits.begin(me, self, owner)?;
                     let mut st = self.state.lock().unwrap();
                     while matches!(*st, State::Running(_)) {
@@ -140,11 +166,41 @@ impl Task {
                     engine.waits.end(me);
                 }
             }
-        }
-        let _ = self.result.set(self.compute(&engine));
-        *self.state.lock().unwrap() = State::Done;
+        };
+        let result = self.compute(&engine).map(Arc::new);
+        *self.state.lock().unwrap() = State::Done { result: result.clone(), asked: asks, used: true };
         self.done.notify_all();
-        self.made().expect("just set")
+        engine.finished(self);
+        result
+    }
+
+    /// The result has been read by whoever `start`ed the task.
+    pub fn read(&self) {
+        self.wanted.store(false, Ordering::Relaxed);
+    }
+
+    /// Take the result, if no other evaluation has seen it. Then nothing that is left can mention
+    /// what the task made: its `keys` are to be forgotten.
+    pub(crate) fn take_unasked(&self) -> Option<Arc<Done>> {
+        self.take_result(|asked, _| !asked)
+    }
+
+    /// Take a result others have seen, if it has not been used since the last sweep.
+    pub(crate) fn take_unused(&self) -> Option<Arc<Done>> {
+        self.take_result(|_, used| !std::mem::take(used))
+    }
+
+    /// Take the result, if there is one, nobody is still to read it, and `when(asked, used)`. If
+    /// it is needed after all it is made again.
+    fn take_result(&self, when: impl FnOnce(bool, &mut bool) -> bool) -> Option<Arc<Done>> {
+        let mut st = self.state.lock().unwrap();
+        let State::Done { result: Ok(d), asked, used } = &mut *st else { return None };
+        if self.wanted.load(Ordering::Relaxed) || !when(*asked, used) {
+            return None;
+        }
+        let d = d.clone();
+        *st = State::New;
+        Some(d)
     }
 
     fn running_on(&self) -> Option<ThreadId> {
@@ -184,7 +240,7 @@ impl Task {
     }
 
     fn restore(&self, engine: &Arc<Engine>, entry: &Entry) -> anyhow::Result<Done> {
-        engine.replay(&entry.ctx)?;
+        let keys = engine.replay(&entry.ctx)?;
         for d in &entry.trace.drvs {
             engine.ensure_drv(d)?;
         }
@@ -192,41 +248,50 @@ impl Task {
             let kept = kept.as_ref().map(|k| k.iter().cloned().collect());
             engine.register_source(StorePath::parse(sp)?, crate::engine::Source { path: path.clone(), kept });
         }
-        Ok(Done { value: entry.result.freeze(engine)?, fingerprint: entry.fingerprint.as_str().into() })
+        let mut sets = vec![];
+        entry.result.sets(&mut sets);
+        Ok(Done {
+            value: entry.result.freeze(engine)?,
+            fingerprint: entry.fingerprint.as_str().into(),
+            keys: if sets.is_empty() { keys.into() } else { Box::default() },
+            _uses: vec![],
+        })
     }
 
     fn run(self: &Arc<Self>, engine: &Arc<Engine>) -> Result<Done, Arc<str>> {
-        STACK.with(|s| s.borrow_mut().push(Frame { task: Some(self.clone()), pending: None, trace: Some(Trace::default()), held: vec![] }));
+        STACK.with(|s| s.borrow_mut().push(Frame::new(Some(self.clone()), Some(Trace::default()))));
         let p = crate::prof::span(crate::prof::Phase::Task);
         let r = self.call(engine);
         drop(p);
         let _p = crate::prof::span(crate::prof::Phase::Result);
-        let frame = STACK.with(|s| s.borrow_mut().pop()).expect("frame");
+        let mut frame = STACK.with(|s| s.borrow_mut().pop()).expect("frame");
         let failed = |e: anyhow::Error| Arc::from(format!("while evaluating {}:\n{e:#}", self.display()));
-        let returned = match (r, frame.pending) {
+        let returned = match (r, frame.pending.take()) {
             (_, Some(e)) | (Err(e), None) => return Err(failed(e)),
             (Ok(v), None) => v,
         };
-        let trace = frame.trace.unwrap_or_default();
+        let trace = frame.trace.take().unwrap_or_default();
+        let keys = frame.keys.take().unwrap_or_default().into();
         let data = match returned {
             Returned::Data(d) => d,
             // its dependents can never be validated: a fingerprint nothing will match. It may
-            // point into the modules the task held, which stay loaded
+            // point into the modules the task held, which stay loaded, and the results it used
             Returned::Other(value, e) => {
                 log::debug!("{}: result not cacheable: {e:#}", self.display());
-                return Ok(Done { value, fingerprint: format!("uncacheable:{:?}:{}", std::time::SystemTime::now(), self.id()).into() });
+                let fingerprint = format!("uncacheable:{:?}:{}", std::time::SystemTime::now(), self.id()).into();
+                return Ok(Done { value, fingerprint, keys, _uses: frame.uses() });
             }
         };
         let value = data.freeze(engine).map_err(failed)?;
         let fingerprint = data.fingerprint(Mode::Content(engine));
         // `data` still holds the functions `value` points to
-        engine.release(frame.held);
+        engine.release(frame.modules);
         if let Some(cache) = &engine.cache {
             engine.persist_sets(&data);
             let entry = Entry { display: self.display(), fingerprint: fingerprint.clone(), ctx: engine.contexts_of(&data), result: data, trace };
             cache.put_entry(&self.set.id, &self.name, &entry);
         }
-        Ok(Done { value, fingerprint: fingerprint.into() })
+        Ok(Done { value, fingerprint: fingerprint.into(), keys, _uses: vec![] })
     }
 
     fn call(&self, engine: &Arc<Engine>) -> anyhow::Result<Returned> {
@@ -288,21 +353,47 @@ struct Frame {
     pending: Option<anyhow::Error>,
     trace: Option<Trace>,
     /// the modules a task loaded for itself
-    held: Vec<(PathBuf, FrozenModule)>,
+    modules: Vec<(PathBuf, FrozenModule)>,
+    /// the results it forced, and their tasks, by the address of the task
+    results: HashMap<usize, (Arc<Task>, Arc<Done>)>,
+    /// what it added to the registry; `None` once it made a lazy set, which may mention that
+    keys: Option<Vec<Key>>,
+}
+
+impl Frame {
+    fn new(task: Option<Arc<Task>>, trace: Option<Trace>) -> Frame {
+        Frame { task, pending: None, trace, modules: vec![], results: HashMap::default(), keys: Some(vec![]) }
+    }
+
+    /// What a value made in it may point into.
+    fn uses(self) -> Vec<Arc<Done>> {
+        self.results.into_values().map(|(_, d)| d).collect()
+    }
 }
 
 thread_local! {
     static STACK: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Run `f` as a module frame: collects pending errors, and returns what the module read.
-pub fn with_frame<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<(T, Trace)> {
-    STACK.with(|s| s.borrow_mut().push(Frame { task: None, pending: None, trace: Some(Trace::default()), held: vec![] }));
+/// Run `f` as a module frame: collects pending errors, and returns what the module read, and the
+/// results it may point into.
+pub fn with_frame<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<(T, Trace, Vec<Arc<Done>>)> {
+    in_frame(Some(Trace::default()), f).map(|(v, mut frame)| (v, frame.trace.take().unwrap_or_default(), frame.uses()))
+}
+
+/// Run `f`, which reads results only to show them: they are held while it runs, and it counts as
+/// no evaluation that has seen them.
+pub fn reading<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    in_frame(None, f).map(|(v, _)| v)
+}
+
+fn in_frame<T>(trace: Option<Trace>, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<(T, Frame)> {
+    STACK.with(|s| s.borrow_mut().push(Frame::new(None, trace)));
     let r = f();
-    let frame = STACK.with(|s| s.borrow_mut().pop()).expect("frame");
-    match frame.pending {
+    let mut frame = STACK.with(|s| s.borrow_mut().pop()).expect("frame");
+    match frame.pending.take() {
         Some(e) => Err(e),
-        None => r.map(|v| (v, frame.trace.unwrap_or_default())),
+        None => r.map(|v| (v, frame)),
     }
 }
 
@@ -313,12 +404,12 @@ pub(crate) fn in_task() -> bool {
 
 /// The module at `path`, if the running task holds it.
 pub(crate) fn held(path: &Path) -> Option<FrozenModule> {
-    STACK.with(|s| s.borrow().last()?.held.iter().find(|(p, _)| p == path).map(|(_, m)| m.clone()))
+    STACK.with(|s| s.borrow().last()?.modules.iter().find(|(p, _)| p == path).map(|(_, m)| m.clone()))
 }
 
 pub(crate) fn hold(path: &Path, m: &FrozenModule) {
     if in_task() {
-        STACK.with(|s| s.borrow_mut().last_mut().expect("a task").held.push((path.to_path_buf(), m.clone())));
+        STACK.with(|s| s.borrow_mut().last_mut().expect("a task").modules.push((path.to_path_buf(), m.clone())));
     }
 }
 
@@ -333,11 +424,15 @@ pub fn record_pending(e: anyhow::Error) {
     });
 }
 
-fn with_trace(f: impl FnOnce(&mut Trace)) {
+fn with_top(f: impl FnOnce(&mut Frame)) {
     STACK.with(|s| {
-        if let Some(Frame { trace: Some(t), .. }) = s.borrow_mut().last_mut() {
-            f(t)
-        }
+        s.borrow_mut().last_mut().map(f);
+    });
+}
+
+fn with_trace(f: impl FnOnce(&mut Trace)) {
+    with_top(|top| {
+        top.trace.as_mut().map(f);
     });
 }
 
@@ -348,6 +443,11 @@ pub fn record(i: Input) {
 
 pub fn record_drv(p: &StorePath) {
     with_trace(|t| t.drvs.push(p.clone()));
+}
+
+/// What is running added `keys` to the registry.
+pub fn record_keys(keys: &[Key]) {
+    with_top(|f| f.keys.iter_mut().for_each(|k| k.extend_from_slice(keys)));
 }
 
 pub fn record_source(p: &StorePath, path: &std::path::Path, kept: Option<Vec<PathBuf>>) {
@@ -430,32 +530,42 @@ impl Pool {
                 }
             };
             if matches!(*task.state.lock().unwrap(), State::Queued) {
-                let _ = task.force_unrecorded();
+                let _ = task.result(false);
             }
         }
     }
 }
 
-/// Force all of `tasks`, in parallel where the pool has threads free.
-pub fn force_all<'t>(engine: &Engine, tasks: &'t [Arc<Task>]) -> Vec<TaskResult<'t>> {
-    let mut queued = 0;
-    // most are done already: seen without a lock
-    let open: Vec<_> = tasks.iter().skip(1).filter(|t| t.result.get().is_none()).collect();
-    if !open.is_empty() {
-        let mut q = engine.pool.queue.lock().unwrap();
-        for t in open {
-            let mut st = t.state.lock().unwrap();
-            if matches!(*st, State::New) {
-                *st = State::Queued;
-                q.push_back(t.clone());
-                queued += 1;
-            }
+/// Give the pool those of `tasks` that nobody has started.
+fn queue<'t>(engine: &Engine, tasks: impl IntoIterator<Item = &'t Arc<Task>>) {
+    let new = |t: &&Arc<Task>| {
+        let mut st = t.state.lock().unwrap();
+        let new = matches!(*st, State::New);
+        if new {
+            *st = State::Queued;
         }
+        new
+    };
+    let new: Vec<Arc<Task>> = tasks.into_iter().filter(new).cloned().collect();
+    let n = new.len();
+    if n > 0 {
+        engine.pool.queue.lock().unwrap().extend(new);
     }
-    for _ in 0..queued {
+    for _ in 0..n.min(engine.jobs) {
         engine.pool.ready.notify_one();
     }
+}
+
+/// Force all of `tasks`, in parallel where the pool has threads free.
+pub fn force_all(engine: &Engine, tasks: &[Arc<Task>]) -> Vec<Result<FrozenValue, Arc<str>>> {
+    let held = |t: &&Arc<Task>| STACK.with(|s| s.borrow().last().is_some_and(|f| f.results.contains_key(&t.address())));
+    queue(engine, tasks.iter().skip(1).filter(|t| !held(t)));
     tasks.iter().map(|t| t.force()).collect()
+}
+
+/// Begin evaluating `tasks` on the pool. Each result is kept until it is [`Task::read`].
+pub fn start<'t>(engine: &Engine, tasks: impl IntoIterator<Item = &'t Arc<Task>>) {
+    queue(engine, tasks.into_iter().inspect(|t| t.wanted.store(true, Ordering::Relaxed)));
 }
 
 impl Engine {
@@ -466,9 +576,12 @@ impl Engine {
         args.write_canonical(&mut canon, Mode::Identity);
         let id: Arc<str> = dv_store::Hash::sha256(canon).to_nix32().into();
         let mut sets = self.lazy_sets.lock().unwrap();
-        sets.entry(id.clone())
-            .or_insert_with(|| Arc::new(LazySet { id, func, args, frozen_args: Default::default(), tasks: Mutex::default(), engine: Arc::downgrade(self) }))
-            .clone()
+        let new = || {
+            // the set stays, and its arguments may mention what the running task made
+            with_top(|f| f.keys = None);
+            Arc::new(LazySet { id: id.clone(), func, args, frozen_args: Default::default(), tasks: Mutex::default(), engine: Arc::downgrade(self) })
+        };
+        sets.entry(id.clone()).or_insert_with(new).clone()
     }
 
     /// A set by id: made this run, or described in the cache.
@@ -536,7 +649,7 @@ impl Engine {
 /// Whether what an evaluation read is still so. Tasks it names are forced (from the cache, if
 /// they hold), without becoming inputs of whoever is running here.
 pub(crate) fn input_holds(engine: &Arc<Engine>, i: &Input) -> bool {
-    STACK.with(|s| s.borrow_mut().push(Frame { task: None, pending: None, trace: None, held: vec![] }));
+    STACK.with(|s| s.borrow_mut().push(Frame::new(None, None)));
     let ok = match i {
         Input::Module { path, closure } => engine.module_closure(path).as_ref() == Some(closure),
         Input::File { path, hash } => file_hash(path) == *hash,
@@ -545,7 +658,7 @@ pub(crate) fn input_holds(engine: &Arc<Engine>, i: &Input) -> bool {
         Input::Dir { path, having: Some(file), hash } => list_dir_having(path, file, engine.jobs).is_ok_and(|l| dir_hash(&l) == *hash),
         Input::Tree { path, decisions, nar } => tree_hash(path, decisions.as_ref()).as_ref() == Some(nar),
         Input::StorePath { path } => std::path::Path::new(path).exists(),
-        Input::Task { set, name, fingerprint } => engine.set_by_id(set).is_ok_and(|s| match s.task(name).force_unrecorded() {
+        Input::Task { set, name, fingerprint } => engine.set_by_id(set).is_ok_and(|s| match s.task(name).result(true) {
             Ok(d) => d.fingerprint == *fingerprint,
             Err(e) => {
                 log::debug!("{name} failed: {e}");

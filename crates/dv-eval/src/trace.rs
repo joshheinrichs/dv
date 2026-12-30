@@ -30,8 +30,6 @@ pub struct Trace {
     pub inputs: Vec<Input>,
     /// `inputs` by hash, for recording each once: a hash, not a copy of the input
     seen: rustc_hash::FxHashMap<u64, u32>,
-    /// tasks recorded, by address: forcing one again need not build its input to find it there
-    pub(crate) tasks: rustc_hash::FxHashSet<usize>,
     /// `.drv` paths instantiated
     pub drvs: Vec<StorePath>,
     /// sources added: store path, disk path, entries kept by the filter

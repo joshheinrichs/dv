@@ -1,11 +1,15 @@
 use std::io::Write;
 use clap::{Parser, Subcommand};
 use dv_eval::Engine;
-use dv_eval::tasks::{STACK_SIZE, force_all};
+use dv_eval::engine::Root;
+use dv_eval::tasks::{STACK_SIZE, Task, reading, start};
 use anyhow::Context;
 use dv_eval::values::{Drv, LazyAttrs, Ref};
+use starlark::environment::Module;
 use starlark::values::{Value, ValueLike};
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[derive(Parser)]
@@ -23,8 +27,23 @@ struct Cli {
     /// print how many tasks were evaluated and how many came from the cache
     #[arg(long, global = true)]
     stats: bool,
+    /// above this much memory, drop results that can be evaluated again (K, M, G or T; 0: never)
+    #[arg(long, global = true, default_value = if cfg!(target_os = "linux") { "4G" } else { "0" }, value_parser = bytes)]
+    max_memory: usize,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// `512M`, `4G`, or `0`.
+fn bytes(s: &str) -> Result<usize, String> {
+    let shift = |c| "KMGT".find(c).map(|i| 10 * (i + 1));
+    let (n, shift) = match s.char_indices().last().and_then(|(i, c)| Some((&s[..i], shift(c)?))) {
+        Some(x) => x,
+        None if s == "0" => return Ok(0),
+        None => return Err("a number and K, M, G or T, as in 4G".into()),
+    };
+    let n: usize = n.parse().map_err(|e| format!("{e}"))?;
+    n.checked_mul(1 << shift).ok_or("too much".into())
 }
 
 #[derive(Subcommand)]
@@ -41,6 +60,56 @@ enum Cmd {
         #[arg(long)]
         dump: Option<PathBuf>,
     },
+}
+
+/// How many attributes are evaluated ahead of the one to print next: enough to keep every thread
+/// busy, few enough that their results do not pile up behind a slow one.
+const AHEAD: usize = 8192;
+
+/// One `-A`: an attribute, or with `names` those attributes of it (`pkgs.*`).
+struct Wanted {
+    path: String,
+    names: Option<Arc<Vec<String>>>,
+}
+
+impl Wanted {
+    fn parse(a: &str, root: &Root, engine: &Arc<Engine>) -> anyhow::Result<Wanted> {
+        let Some(path) = a.strip_suffix(".*") else {
+            return Ok(Wanted { path: a.to_string(), names: None });
+        };
+        with_attr(root, path, engine, |v| {
+            let set = v.downcast_ref::<LazyAttrs>().with_context(|| format!("{path} is not a lazy set"))?;
+            let names = set.names.clone().with_context(|| format!("{path} does not list its names"))?;
+            Ok(Wanted { path: path.to_string(), names: Some(names) })
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.names.as_ref().map_or(1, |n| n.len())
+    }
+
+    fn attrs(&self) -> impl Iterator<Item = String> {
+        let attr = |i| match &self.names {
+            Some(names) => format!("{}.{}", self.path, names[i]),
+            None => self.path.clone(),
+        };
+        (0..self.len()).map(attr)
+    }
+}
+
+/// `f` of the value at `path`, a dotted path into the globals of `root`.
+fn with_attr<T>(root: &Root, path: &str, engine: &Arc<Engine>, f: impl FnOnce(Value) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let head = path.split('.').next().unwrap();
+    reading(|| Module::with_temp_heap(|m| f(select(root.get(head, m.heap(), engine)?, path, m.heap())?)))
+}
+
+/// What evaluates `pkgs.a`, and the first step to `pkgs.a.b`, if `pkgs` is a lazy set.
+fn task_of(root: &Root, path: &str, engine: &Arc<Engine>) -> Option<Arc<Task>> {
+    let mut parts = path.split('.');
+    Module::with_temp_heap(|m| {
+        let v = root.get(parts.next()?, m.heap(), engine).ok()?.get_attr(parts.next()?, m.heap()).ok()??;
+        Some(v.downcast_ref::<Ref>()?.task.clone())
+    })
 }
 
 /// Follow `a.b.c`, forcing lazy references on the way and at the end.
@@ -84,70 +153,51 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(dir) = dump {
                 std::fs::create_dir_all(dir)?;
             }
-            let engine = Engine::new(root, jobs, cache, dump.clone())?;
+            let max_memory = (cli.max_memory > 0).then_some(cli.max_memory);
+            let engine = Engine::new(root, jobs, cache, dump.clone(), max_memory)?;
             let module = engine.load_root(&file)?;
-            // `pkgs.*`: every attribute of a lazy set that lists its names
-            let attrs = &starlark::environment::Module::with_temp_heap(|m| -> anyhow::Result<Vec<String>> {
-                let mut out = vec![];
-                for a in attrs {
-                    let Some(prefix) = a.strip_suffix(".*") else {
-                        out.push(a.clone());
-                        continue;
-                    };
-                    let head = prefix.split('.').next().unwrap();
-                    let v = select(module.get(head, m.heap(), &engine)?, prefix, m.heap())?;
-                    let set = v.downcast_ref::<LazyAttrs>().with_context(|| format!("{prefix} is not a lazy set"))?;
-                    let names = set.names.as_ref().with_context(|| format!("{prefix} does not list its names"))?;
-                    out.extend(names.iter().map(|n| format!("{prefix}.{n}")));
-                }
-                Ok(out)
-            })?;
+            let wanted = attrs.iter().map(|a| Wanted::parse(a, &module, &engine)).collect::<anyhow::Result<Vec<_>>>()?;
             // with several attributes each line says which, and one that fails does not stop the rest
-            let many = attrs.len() > 1;
-            let failed = starlark::environment::Module::with_temp_heap(|m| {
-                // `pkgs.a`, `pkgs.b`, …: the lazy attributes named start together, on the pool
-                let tasks: Vec<_> = attrs
-                    .iter()
-                    .filter_map(|a| {
-                        let mut parts = a.split('.');
-                        let v = module.get(parts.next()?, m.heap(), &engine).ok()?;
-                        let v = v.get_attr(parts.next()?, m.heap()).ok()??;
-                        Some(v.downcast_ref::<Ref>()?.task.clone())
-                    })
-                    .collect();
-                force_all(&engine, &tasks);
-                let mut failed = 0;
-                // one write for the lot, not one per line
-                let mut stdout = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock());
-                for a in attrs {
-                    let r = (|| -> anyhow::Result<String> {
-                        let head = a.split('.').next().unwrap();
-                        let v = select(module.get(head, m.heap(), &engine)?, a, m.heap())?;
-                        Ok(match v.downcast_ref::<Drv>() {
-                            Some(d) => d.drv_path.to_string(),
-                            None => v.to_string(),
-                        })
-                    })();
-                    match r {
-                        Ok(s) if many => writeln!(stdout, "{a}\t{s}")?,
-                        Ok(s) => writeln!(stdout, "{s}")?,
-                        Err(e) if many => {
-                            failed += 1;
-                            writeln!(stdout, "{a}\terror")?;
-                            eprintln!("error: {a}: {e:#}");
-                        }
-                        Err(e) => return Err(e),
-                    }
+            let many = wanted.iter().map(Wanted::len).sum::<usize>() > 1;
+            let mut attrs = wanted.iter().flat_map(Wanted::attrs);
+            let mut ahead: VecDeque<(String, Option<Arc<Task>>)> = VecDeque::new();
+            let mut failed = 0;
+            let mut stdout = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock());
+            loop {
+                if ahead.len() <= AHEAD / 2 {
+                    let more: Vec<_> = attrs.by_ref().take(AHEAD - ahead.len()).map(|a| (task_of(&module, &a, &engine), a)).map(|(t, a)| (a, t)).collect();
+                    start(&engine, more.iter().filter_map(|(_, t)| t.as_ref()));
+                    ahead.extend(more);
                 }
-                stdout.flush()?;
-                Ok(failed)
-            })?;
+                let Some((a, task)) = ahead.pop_front() else { break };
+                let r = with_attr(&module, &a, &engine, |v| {
+                    Ok(match v.downcast_ref::<Drv>() {
+                        Some(d) => d.drv_path.to_string(),
+                        None => v.to_string(),
+                    })
+                });
+                match r {
+                    Ok(s) if many => writeln!(stdout, "{a}\t{s}")?,
+                    Ok(s) => writeln!(stdout, "{s}")?,
+                    Err(e) if many => {
+                        failed += 1;
+                        writeln!(stdout, "{a}\terror")?;
+                        eprintln!("error: {a}: {e:#}");
+                    }
+                    Err(e) => return Err(e),
+                }
+                if let Some(t) = task {
+                    t.read();
+                }
+            }
+            stdout.flush()?;
             engine.dump_cached()?;
             if cli.stats {
                 eprintln!(
-                    "tasks: {} evaluated, {} from the cache; {} derivations",
+                    "tasks: {} evaluated, {} from the cache, {} dropped to save memory; {} derivations",
                     engine.stats.evaluated.load(Ordering::Relaxed),
                     engine.stats.cached.load(Ordering::Relaxed),
+                    engine.stats.dropped.load(Ordering::Relaxed),
                     engine.registry.count()
                 );
             }
@@ -167,7 +217,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             // freeing every module, value and derivation one by one only to exit: the OS does it at once
             std::mem::forget(engine);
             if failed > 0 {
-                anyhow::bail!("{failed} of {} attributes failed", attrs.len());
+                anyhow::bail!("{failed} of {} attributes failed", wanted.iter().map(Wanted::len).sum::<usize>());
             }
         }
     }

@@ -74,7 +74,8 @@ the ones that haven't started on the pool first, then waits on each. Because nob
 work that nobody is doing, this can't deadlock without a real dependency cycle. A cycle is
 found by following "waits for" edges between threads and is reported as an error.
 
-Results are frozen starlark heaps. They're `Send + Sync`, and they live as long as the engine.
+Results are frozen starlark heaps. They're `Send + Sync`. A task holds the results it forced
+until it is done, so the run can drop one at any time without pulling it from under a task.
 
 ## What a run keeps
 
@@ -88,6 +89,28 @@ A run holds what later packages can ask for, not what it took to make each one:
   functions. A file asked for again after that is evaluated once more, and then stays.
 - **`.drv` texts** go to the cache and to `--dump` as they are written. In memory a derivation
   is its inputs, its output names and its `hashDerivationModulo`.
+
+`--max-memory` (4G by default on Linux, no cap elsewhere) makes it keep less. When dv's own
+memory gets near the cap, a *sweep* drops finished results:
+
+- First the ones no other task has used, which in a large set is most of them. All trace of such
+  a package goes: its result, derivations, registry entries and task.
+- If those were less than half, also shared results that nothing has used since the last sweep.
+  Their registry entries stay, because strings in other results may mention them.
+
+A dropped result that is needed again comes from the cache, or is evaluated again, however often
+that is. With a cap far below what the packages in use share, most of the work is repeats. The
+cap is not a hard limit: what is running has to fit, and so does the list of names (about 550 MB
+for a million packages, while it is made). Lazy sets, `path()` sources and files that several
+tasks loaded are never dropped.
+
+Registry entries are counted, because two tasks can make the same derivation. A task that makes
+a new lazy set keeps its entries: the set stays, and its arguments may mention them. If a string
+mentions an entry that was dropped all the same, dv stops, since the derivation it goes into
+would lack an input.
+
+`dv instantiate` evaluates at most 8,192 attributes ahead of the one it prints next, so that
+results don't pile up behind a slow one.
 
 ## Incremental evaluation
 

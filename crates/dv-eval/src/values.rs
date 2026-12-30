@@ -117,8 +117,7 @@ pub fn outputs_in_order(order: &[String], paths: &BTreeMap<String, String>) -> V
 
 fn forced<'v>(task: &Arc<Task>) -> Option<Value<'v>> {
     match task.force() {
-        // SAFETY: task results live as long as the engine, which outlives every evaluation
-        Ok(d) => Some(unsafe { d.value.unchecked_frozen_value() }.to_value()),
+        Ok(v) => Some(v.to_value()),
         Err(e) => {
             record_pending(anyhow::anyhow!("{e}"));
             None
@@ -147,10 +146,10 @@ impl fmt::Display for Ref {
 }
 
 impl Ref {
-    /// The value, or the error computing it.
+    /// The value, or the error computing it ([`Task::force`]).
     pub fn value<'v>(&self) -> anyhow::Result<Value<'v>> {
         match self.task.force() {
-            Ok(d) => Ok(unsafe { d.value.unchecked_frozen_value() }.to_value()),
+            Ok(v) => Ok(v.to_value()),
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     }

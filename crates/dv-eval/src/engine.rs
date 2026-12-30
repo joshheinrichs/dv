@@ -2,10 +2,11 @@
 //! is to be written.
 
 use crate::cache::{Cache, CtxJ, ModuleRecord};
-use crate::context::{Ctx, Registry};
+use crate::context::{Ctx, Key, Registry};
 use crate::data::{Data, Func};
 use crate::derivation::ModuloCache;
-use crate::tasks::{self, LazySet, Pool, Waits, record_source, with_frame};
+use crate::memory::Memory;
+use crate::tasks::{self, Done, LazySet, Pool, Waits, record_source, with_frame};
 use anyhow::{Context, bail};
 use dv_store::{Hash, StorePath};
 use starlark::any::ProvidesStaticType;
@@ -32,6 +33,8 @@ pub struct Source {
 pub struct Stats {
     pub evaluated: AtomicUsize,
     pub cached: AtomicUsize,
+    /// results dropped to save memory
+    pub dropped: AtomicUsize,
 }
 
 pub struct Engine {
@@ -51,6 +54,9 @@ pub struct Engine {
     pub cache: Option<Arc<Cache>>,
     /// where every `.drv` is written, as well
     dump: Option<PathBuf>,
+    pub(crate) memory: Option<Memory>,
+    /// results forced outside any evaluation: nothing says when they are no longer used
+    pub(crate) pinned: Mutex<Vec<Arc<Done>>>,
     pub stats: Stats,
     modules: Mutex<HashMap<PathBuf, Arc<ModuleSlot>>>,
     /// per loaded module: hash of its source, its loads' closures, and what its top level read
@@ -102,6 +108,8 @@ struct Loaded {
     module: FrozenModule,
     /// its own functions, as [`Engine::funcs`] knows them
     funcs: Vec<ValueIdentity<'static>>,
+    /// the results its top level forced: its globals may point into them
+    _uses: Vec<Arc<Done>>,
 }
 
 /// Handed to builtins through `Evaluator::extra`.
@@ -119,8 +127,9 @@ thread_local! {
 
 impl Engine {
     /// `jobs` worker threads (0: evaluate on the calling thread only); results cached in
-    /// `cache`, and every `.drv` written to the directory `dump`, if given.
-    pub fn new(root: PathBuf, jobs: usize, cache: Option<PathBuf>, dump: Option<PathBuf>) -> anyhow::Result<Arc<Engine>> {
+    /// `cache`, and every `.drv` written to the directory `dump`, if given. Above `max_memory`
+    /// bytes, results that can be made again are dropped.
+    pub fn new(root: PathBuf, jobs: usize, cache: Option<PathBuf>, dump: Option<PathBuf>, max_memory: Option<usize>) -> anyhow::Result<Arc<Engine>> {
         let cache = cache.map(Cache::open).transpose().context("opening the cache")?.map(Arc::new);
         let e = Arc::new(Engine {
             root,
@@ -133,6 +142,8 @@ impl Engine {
             nar_hashes: Mutex::default(),
             cache: cache.clone(),
             dump,
+            memory: max_memory.map(Memory::new),
+            pinned: Mutex::default(),
             stats: Stats::default(),
             modules: Mutex::default(),
             closures: RwLock::default(),
@@ -283,6 +294,15 @@ impl Engine {
         }
     }
 
+    /// Forget which files were let go, and the closures of files that are not loaded: a file is
+    /// read again if it is asked for again.
+    pub(crate) fn forget_modules(&self) {
+        let mut modules = self.modules.lock().unwrap();
+        // one that is being loaded is held by whoever loads it
+        modules.retain(|_, s| s.loaded.get().is_some() || Arc::strong_count(s) > 1);
+        self.closures.write().unwrap().retain(|p, _| modules.contains_key(p));
+    }
+
     /// The `.drv` of a derivation just made: to the cache, and where `dump` says.
     pub fn write_drv(&self, path: &StorePath, aterm: &str) -> anyhow::Result<()> {
         if let Some(c) = &self.cache {
@@ -321,7 +341,7 @@ impl Engine {
         let ctx = EvalCtx { module: Some(path.to_path_buf()), ..self.ctx() };
         let globals = self.globals.get_or_init(crate::globals::globals);
         let p = crate::prof::span(crate::prof::Phase::Module);
-        let ((frozen, names), trace) = with_frame(|| {
+        let ((frozen, names), trace, uses) = with_frame(|| {
             Module::with_temp_heap(|module| {
                 {
                     let mut eval = Evaluator::new(&module);
@@ -386,7 +406,7 @@ impl Engine {
             };
             c.put_module(path, &record);
         }
-        Ok(Loaded { module: frozen, funcs: own })
+        Ok(Loaded { module: frozen, funcs: own, _uses: uses })
     }
 
     /// The file `dv instantiate` evaluates, as its globals. A module whose globals are data
@@ -423,7 +443,7 @@ impl Engine {
 
     pub fn register_source(&self, path: StorePath, src: Source) {
         record_source(&path, &src.path, src.kept.as_ref().map(|k| k.iter().cloned().collect()));
-        self.registry.register_path(&path, Ctx::Opaque(path.clone()));
+        self.registry.add(vec![(Key::of_path(&path), Ctx::Opaque(path.clone()), None)]);
         self.sources.lock().unwrap().insert(path, src);
     }
 
@@ -436,17 +456,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Registry entries stored with cached data.
-    pub fn replay(&self, ctx: &[(String, CtxJ)]) -> anyhow::Result<()> {
-        for (k, c) in ctx {
-            let c = c.to_ctx()?;
-            match &c {
+    /// Registry entries stored with cached data. Returns their keys.
+    pub fn replay(&self, ctx: &[(String, CtxJ)]) -> anyhow::Result<Vec<Key>> {
+        let entries = ctx.iter().map(|(k, c)| Ok((k.clone(), c.to_ctx()?))).collect::<anyhow::Result<Vec<_>>>()?;
+        for (_, c) in &entries {
+            match c {
                 Ctx::Built { drv, .. } | Ctx::Deep(drv) => self.ensure_drv(drv)?,
                 Ctx::Opaque(_) => {}
             }
-            self.registry.insert(k.clone(), c)?;
         }
-        Ok(())
+        self.registry.insert(entries)
     }
 }
 

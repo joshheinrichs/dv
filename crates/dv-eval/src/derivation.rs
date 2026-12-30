@@ -2,14 +2,14 @@
 //! Derivations in the attributes have become their `out` path, as `printValueAsJSON` and
 //! `coerceToString` do in Nix.
 
-use crate::context::{Collected, Ctx, Made, Registry};
+use crate::context::{Collected, Ctx, Key, Made, Registry};
 use anyhow::{Context, bail};
 use dv_store::path::{check_name, hash_placeholder, render_placeholder, unknown_ca_output};
 use dv_store::{Algo, Derivation, Escaped, Hash, HashModulo, Method, Output, StorePath};
 use serde_json::Value as J;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct Instantiated {
     pub drv_path: StorePath,
@@ -18,6 +18,8 @@ pub struct Instantiated {
     pub outputs: BTreeMap<String, String>,
     /// as the `outputs` attribute ordered them
     pub output_order: Vec<String>,
+    /// what it added to the registry
+    pub keys: Vec<Key>,
 }
 
 /// Takes each `.drv` as it is written: nothing holds its text afterwards.
@@ -70,6 +72,11 @@ impl ModuloCache {
         let h = drv.hash_modulo(false, &mut |q| self.get(reg, q)).expect("valid derivation");
         self.0.lock().unwrap().insert(p.clone(), h.clone());
         h
+    }
+
+    /// Drop what was computed: it can be again.
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
     }
 }
 
@@ -257,38 +264,39 @@ fn instantiate_inner(
         outputs: drv.outputs.keys().cloned().collect(),
         modulo: drv.hash_modulo(false, &mut |p| modulo.get(reg, p))?,
     };
-    let paths = register(reg, &drv_path, &drv, made)?;
+    let (paths, keys) = register(reg, &drv_path, &drv, made)?;
     crate::prof::detail("inst: register", t);
-    Ok(Instantiated { drv_path, name: std::mem::take(&mut drv.name), outputs: paths, output_order: outputs })
+    Ok(Instantiated { drv_path, name: std::mem::take(&mut drv.name), outputs: paths, output_order: outputs, keys })
 }
 
 /// Make `drv` known: as a derivation, and its path and outputs for string context. Returns the
-/// path (or placeholder) of each output.
-pub fn register(reg: &Registry, drv_path: &StorePath, drv: &Derivation, made: Made) -> anyhow::Result<BTreeMap<String, String>> {
-    reg.register_drv(drv_path, made);
-    reg.register_path(drv_path, Ctx::Deep(drv_path.clone()));
+/// path (or placeholder) of each output, and the registry keys.
+fn register(reg: &Registry, drv_path: &StorePath, drv: &Derivation, made: Made) -> anyhow::Result<(BTreeMap<String, String>, Vec<Key>)> {
+    let mut entries = vec![(Key::of_path(drv_path), Ctx::Deep(drv_path.clone()), Some(Arc::new(made)))];
     let mut paths = BTreeMap::new();
     for (o, out) in &drv.outputs {
         let built = Ctx::Built { drv: drv_path.clone(), outputs: vec![o.clone()] };
         let s = match out {
             Output::InputAddressed(p) => {
-                reg.register_path(p, built);
+                entries.push((Key::of_path(p), built, None));
                 p.to_string()
             }
             Output::CaFixed { method, hash } => {
                 let p = drv.fixed_output_path(o, *method, hash)?;
-                reg.register_path(&p, built);
+                entries.push((Key::of_path(&p), built, None));
                 p.to_string()
             }
             _ => {
                 let p = render_placeholder(&unknown_ca_output(drv_path, o));
-                reg.register_placeholder(&p, built);
+                entries.push((Key::of_placeholder(&p), built, None));
                 p
             }
         };
         paths.insert(o.clone(), s);
     }
-    Ok(paths)
+    let keys = entries.iter().map(|(k, ..)| *k).collect();
+    reg.add(entries);
+    Ok((paths, keys))
 }
 
 /// A `drvPath` context: the derivation's closure, every `.drv` in it with all its outputs.
@@ -304,7 +312,8 @@ fn deep_closure(reg: &Registry, root: &StorePath, ctx: &mut Collected) {
             ctx.drvs.entry(p.clone()).or_default().outputs.extend(m.outputs.iter().cloned());
             ctx.srcs.extend(m.srcs.iter().cloned());
             todo.extend(m.drvs.iter().cloned());
-        } else if let Some(d) = reg.drv(&p) {
+        } else {
+            let d = reg.drv(&p).unwrap_or_else(|| panic!("{p}: not a derivation of this evaluation"));
             ctx.drvs.entry(p.clone()).or_default().outputs.extend(d.outputs.keys().cloned());
             ctx.srcs.extend(d.input_srcs.iter().cloned());
             todo.extend(d.input_drvs.keys().cloned());

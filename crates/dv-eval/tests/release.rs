@@ -50,7 +50,7 @@ fn results_outlive_their_files() {
 fn run(root: &Path, jobs: usize, n: usize) -> Vec<String> {
     let root = root.to_path_buf();
     let work = move || {
-        let e = Engine::new(root.clone(), jobs, None, None).unwrap();
+        let e = Engine::new(root.clone(), jobs, None, None, None).unwrap();
         let m = e.load(&root.join("root.star")).unwrap();
         Module::with_temp_heap(|module| {
             let set = unsafe { m.get("pkgs").unwrap().unchecked_frozen_value() }.to_value();

@@ -33,7 +33,7 @@ fn get(engine: &Arc<Engine>, global: &str, attr: &str) -> Result<String, String>
 #[test]
 fn semantics() {
     big_stack(|| {
-        let e = Engine::new(PathBuf::from("/"), 4, None, None).unwrap();
+        let e = Engine::new(PathBuf::from("/"), 4, None, None, None).unwrap();
         let c = get(&e, "set", "c").unwrap();
         assert!(c.ends_with("-c.drv"), "{c}");
         // equal calls are one set: same tasks, nothing recomputed
@@ -58,7 +58,7 @@ fn semantics() {
 fn parallel() {
     let time = |jobs: usize| -> (Duration, String) {
         big_stack(move || {
-            let e = Engine::new(PathBuf::from("/"), jobs, None, None).unwrap();
+            let e = Engine::new(PathBuf::from("/"), jobs, None, None, None).unwrap();
             let m = e.load(&file()).unwrap();
             let ctx = e.ctx();
             let t = Instant::now();

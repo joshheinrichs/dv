@@ -41,7 +41,7 @@ fn run(root: &Path, cache: &Path, names: &[&str]) -> Run {
     std::thread::Builder::new()
         .stack_size(STACK_SIZE)
         .spawn(move || {
-            let e = Engine::new(root.clone(), 2, Some(cache), None).unwrap();
+            let e = Engine::new(root.clone(), 2, Some(cache), None, None).unwrap();
             let m = e.load(&root.join("root.star")).unwrap();
             let drvs = Module::with_temp_heap(|module| {
                 let set = unsafe { m.get("pkgs").unwrap().unchecked_frozen_value() }.to_value();
